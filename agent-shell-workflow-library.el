@@ -52,6 +52,27 @@
 (require 'agent-shell-workflow-pipeline)
 (require 'agent-shell-workflow-workspace-actions)
 
+(agent-shell-workflow-define denote-plan-next-task
+  :doc "Execute the next ready task in a Denote plan"
+  :category "Planning"
+  :args ((note :prompt "Plan identifier or path: "))
+  :template "Execute the next ready task in Denote plan {{args.note}}.
+Discover and call denote_next_tasks on the denote-workflow service.
+Inspect active tasks first, honor dependencies, then use denote_update_note
+to record progress and evidence. Verify the work and keep the plan current."
+  :submit t :target :session-reuse)
+
+(agent-shell-workflow-define denote-plan-close
+  :doc "Prepare a Denote plan for closeout"
+  :category "Planning"
+  :args ((note :prompt "Plan identifier or path: "))
+  :template "Review Denote plan {{args.note}} for closeout. Discover and call
+denote_next_tasks and denote_update_note on the denote-workflow service.
+Verify acceptance and resolve questions substantively. Discover
+denote_close_note and follow its confirmation contract; only pass confirmed
+when the user has explicitly confirmed closeout."
+  :submit t :target :session-reuse)
+
 (agent-shell-workflow-define commit-group
   :doc "Prepare explicit files for verified workspace commits"
   :category "Workspace"
