@@ -1380,18 +1380,46 @@ prompts the user with `y-or-n-p'.  Returns one of `queue', `wait',
          'wait))
       (other other))))
 
-(defun agent-shell-workflow--sanitize-for-serialization (obj)
-  "Convert unreadable objects in OBJ to readable representations."
-  (cond
-   ((bufferp obj) (buffer-name obj))
-   ((processp obj) (process-name obj))
-   ((markerp obj) (marker-position obj))
-   ((consp obj)
-    (cons (agent-shell-workflow--sanitize-for-serialization (car obj))
-          (agent-shell-workflow--sanitize-for-serialization (cdr obj))))
-   ((vectorp obj)
-    (vconcat (mapcar #'agent-shell-workflow--sanitize-for-serialization obj)))
-   (t obj)))
+(defun agent-shell-workflow--sanitize-for-serialization (obj &optional seen)
+  "Convert unreadable objects in OBJ to readable representations.
+SEEN is an internal hash table tracking active cons and vector
+ancestors to break circular references."
+  (let ((seen (or seen (make-hash-table :test #'eq))))
+    (cond
+     ((bufferp obj) (buffer-name obj))
+     ((processp obj) (process-name obj))
+     ((markerp obj) (marker-position obj))
+     ((and (not (symbolp obj)) (functionp obj)) nil)
+     ((or (windowp obj) (framep obj) (overlayp obj) (hash-table-p obj)) nil)
+     ((consp obj)
+      (if (gethash obj seen)
+          nil
+        (puthash obj t seen)
+        (unwind-protect
+            (cons (agent-shell-workflow--sanitize-for-serialization (car obj) seen)
+                  (agent-shell-workflow--sanitize-for-serialization (cdr obj) seen))
+          (remhash obj seen))))
+     ((vectorp obj)
+      (if (gethash obj seen)
+          []
+        (puthash obj t seen)
+        (unwind-protect
+            (vconcat (mapcar (lambda (elt)
+                               (agent-shell-workflow--sanitize-for-serialization elt seen))
+                             obj))
+          (remhash obj seen))))
+     (t obj))))
+
+(defun agent-shell-workflow--merge-ctx (base updates)
+  "Return a new plist merging UPDATES onto BASE without transient callbacks."
+  (let ((merged nil))
+    (dolist (plist (list base updates))
+      (let ((rem plist))
+        (while rem
+          (unless (eq (car rem) :on-skip)
+            (setq merged (plist-put merged (car rem) (cadr rem))))
+          (setq rem (cddr rem)))))
+    merged))
 
 (defun agent-shell-workflow--set-queue-item-status (item status)
   "Set `agent-shell-queue' ITEM status to STATUS without compile-time coupling."
@@ -1845,12 +1873,7 @@ a `display-buffer' action alist, or a function."
               (agent-shell-workflow-exec-pre
                spec initial-ctx
                (lambda (updated-ctx)
-                 (let* ((merged-ctx (let ((c (copy-sequence initial-ctx))
-                                          (rem updated-ctx))
-                                      (while rem
-                                        (setq c (plist-put c (car rem) (cadr rem)))
-                                        (setq rem (cddr rem)))
-                                      c))
+                 (let* ((merged-ctx (agent-shell-workflow--merge-ctx initial-ctx updated-ctx))
                         (effective-dir (or (plist-get merged-ctx :context-dir) dir))
                         (default-directory effective-dir)
                         (rendered (agent-shell-workflow-render (agent-shell-workflow-spec-template spec) merged-ctx))
@@ -1985,12 +2008,7 @@ so the next repository starts only after the previous item completes."
                                    (advance-once)))
                       (lambda (updated-ctx)
                         (condition-case inner-err
-                            (let* ((merged-ctx (let ((c (copy-sequence initial-ctx))
-                                                     (rem updated-ctx))
-                                                 (while rem
-                                                   (setq c (plist-put c (car rem) (cadr rem)))
-                                                   (setq rem (cddr rem)))
-                                                 c))
+                            (let* ((merged-ctx (agent-shell-workflow--merge-ctx initial-ctx updated-ctx))
                                    (effective-dir (or (plist-get merged-ctx :context-dir) dir))
                                    (default-directory effective-dir)
                                    (shell-buf (resolve-shell-for-dir effective-dir repo-display))

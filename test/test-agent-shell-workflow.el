@@ -4113,7 +4113,11 @@ and prompt is enqueued for target shell."
                (should (null (cdr (assoc dir-clean res))))
                (should (equal (cdr (assoc dir-b res)) "q2"))
                ;; Item 1 is active and immediately scheduled for buf-a.
-               (should (eq (agent-shell-queue-item-status (cdr (gethash "q1" items))) 'active))
+               (let* ((item1 (cdr (gethash "q1" items)))
+                      (parsed (read (agent-shell-queue-item-args item1))))
+                 (should (eq (agent-shell-queue-item-status item1) 'active))
+                 (should (eq (plist-get parsed :workflow-id) 'group-create-commit-series))
+                 (should-not (plist-member (plist-get parsed :ctx) :on-skip)))
                (should (equal dispatched-bufs (list (buffer-name buf-a))))
                ;; Item 2 is blocked.dep waiting on Item 1.
                (should (eq (agent-shell-queue-item-status (cdr (gethash "q2" items))) 'blocked.dep))
@@ -4172,6 +4176,46 @@ and prompt is enqueued for target shell."
                    'x '("/tmp/skip" "/tmp/err" "/tmp/ok") :together nil :serial nil)))
          (should (equal (nreverse seen) '("/tmp/skip" "/tmp/err" "/tmp/ok")))
          (should (equal res '(("/tmp/skip" . nil) ("/tmp/err" . nil) ("/tmp/ok" . ok)))))))))
+
+(ert-deftest agent-shell-workflow/sanitize-for-serialization-strips-closures-and-cycles ()
+  "Serialization sanitizer strips closures/cycles while keeping symbols and DAGs."
+  (let* ((rec-fn (letrec ((self (lambda () (funcall self)))) self))
+         (compiled-fn (byte-compile (lambda (x) x)))
+         (emacs29-env (list (cons 'x 1)))
+         (emacs29-closure (list 'closure emacs29-env '(_reason) 'x))
+         (shared (list 'a 'b))
+         (cyclic-list (list 1 2))
+         (cyclic-vec (vector 'v nil)))
+    (setcdr emacs29-env (list (cons 'step emacs29-closure)))
+    (setcdr (cdr cyclic-list) cyclic-list)
+    (aset cyclic-vec 1 cyclic-vec)
+    (let* ((input (list :shell-reuse 'always
+                        :rec-fn rec-fn
+                        :compiled-fn compiled-fn
+                        :e29-fn emacs29-closure
+                        :shared (list shared shared)
+                        :cyclic-list cyclic-list
+                        :cyclic-vec cyclic-vec))
+           (sanitized (agent-shell-workflow--sanitize-for-serialization input))
+           (roundtrip (read (prin1-to-string sanitized))))
+      (should (eq (plist-get roundtrip :shell-reuse) 'always))
+      (should (null (plist-get roundtrip :rec-fn)))
+      (should (null (plist-get roundtrip :compiled-fn)))
+      (if (functionp emacs29-closure)
+          (should (null (plist-get roundtrip :e29-fn)))
+        (should (listp (plist-get roundtrip :e29-fn))))
+      (should (equal (plist-get roundtrip :shared) '((a b) (a b))))
+      (should (equal (plist-get roundtrip :cyclic-list) '(1 2)))
+      (should (equal (plist-get roundtrip :cyclic-vec) [v []])))))
+
+(ert-deftest agent-shell-workflow/merge-ctx-strips-transient-on-skip ()
+  "Merging workflow contexts drops transient `:on-skip' callbacks."
+  (let* ((base (list :a 1 :on-skip #'ignore))
+         (updates (list :b 2 :on-skip #'ignore))
+         (merged (agent-shell-workflow--merge-ctx base updates)))
+    (should (equal merged '(:a 1 :b 2)))
+    (should (plist-member base :on-skip))
+    (should (plist-member updates :on-skip))))
 
 (provide 'test-agent-shell-workflow)
 
