@@ -339,7 +339,9 @@ all repositories in parallel asynchronously."
                        (agent-shell-workflow-library--group-commit-finalize
                         ctx nil clean-entries)
                      (agent-shell-workflow-skip
-                      (message "Workflow skipped: %s" (cadr skip))))
+                      (message "Workflow skipped: %s" (cadr skip))
+                      (when-let* ((on-skip (plist-get ctx :on-skip)))
+                        (funcall on-skip (cadr skip)))))
                  (agent-shell-workflow--gather-async
                   (nreverse wave2-pairs)
                   (lambda (wave2)
@@ -386,7 +388,8 @@ all repositories in parallel asynchronously."
   :args ((group :prompt "Repository group (optional): " :type symbol :optional t)
          (instructions :prompt "Additional instructions (optional): " :optional t))
   :pre-op #'agent-shell-workflow-library--group-create-commit-pre-op
-  :together t
+  :serial t
+  :shell-reuse always
   :template "Create one git commit in each dirty repository below ({{commit-group-dirty-count}} dirty, {{commit-group-clean-count}} clean):
 
 ## Dirty Repositories (Status, Diff, Recent Commits):

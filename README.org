@@ -77,22 +77,28 @@ shell (=:foreground= is downgraded to =:display=) and backgrounds the rest.
 
 * Multi-repository workflows
 
-A workflow can work across several repositories in two ways:
+A workflow can work across several repositories in three ways:
 
 - *Together:* =(agent-shell-workflow-dispatch ID :repos '("/a" "/b"))= runs one
   session.  The first directory is the context directory (shell, debounce);
   every directory is in =:repos= for pre-ops and in the ={{repos}}= template
   variable, one per line.  Without =:repos=, =:repos= is the single context
   directory.  Workflows defined with =:together t= (=group-fix-ci=,
-  =group-create-commit=, =group-create-commit-series=, =group-git-status=, and
-  =group-exec-all=) run together automatically when dispatched via
-  ~agent-shell-workflow-dispatch-group~, ~agent-shell-workflow-select-group~,
-  ~agent-shell-workflow-select~, or ~magit-dash-dispatch-workflow~.
+  =group-git-status=, and =group-exec-all=) run together automatically when
+  dispatched via ~agent-shell-workflow-dispatch-group~,
+  ~agent-shell-workflow-select-group~, ~agent-shell-workflow-select~, or
+  ~magit-dash-dispatch-workflow~.
+- *Serial (queue-backed):* Workflows defined with =:serial t=
+  (=group-create-commit= and =group-create-commit-series=) or dispatched with
+  =:serial t= / =:target :queue= enqueue one task per repository into
+  ~agent-shell-queue~ targeting that repository's own shell, chained via
+  =blocked.dep= so each repository runs only after the previous one finishes.
+  Pass =:serial nil= to run in independent shells concurrently, or =:together t=
+  to run in a single shared session.
 - *Iterate:* =agent-shell-workflow-dispatch-group= dispatches once per
   repository of a group (a symbol in ~agent-shell-workflow-repo-groups~ or a
   list of directories), each with its own context directory, unless the spec
-  sets =:together t= or =:together t= is passed explicitly.  =group-exec= uses
-  iterate mode.
+  sets =:together t= or =:serial t=.  =group-exec= uses iterate mode.
 
 * Workspace resources and exact worktrees
 

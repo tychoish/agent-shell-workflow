@@ -758,7 +758,9 @@ non-nil, fetches all repositories in parallel asynchronously."
                        (agent-shell-workflow-library--group-fix-ci-finalize
                         ctx metas nil healthy-metas date)
                      (agent-shell-workflow-skip
-                      (message "Workflow skipped: %s" (cadr skip))))
+                      (message "Workflow skipped: %s" (cadr skip))
+                      (when-let* ((on-skip (plist-get ctx :on-skip)))
+                        (funcall on-skip (cadr skip)))))
                  ;; Wave 2: download failed logs and metadata in parallel.
                  (agent-shell-workflow--gather-async
                   (nreverse detail-pairs)

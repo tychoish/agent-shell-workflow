@@ -3916,8 +3916,8 @@ and prompt is enqueued for target shell."
 (ert-deftest agent-shell-workflow/dispatch-group-honors-spec-together ()
   "Specs with `:together t' default `dispatch-group' to a single `:repos' call."
   (should (agent-shell-workflow-spec-together (agent-shell-workflow-get 'group-fix-ci)))
-  (should (agent-shell-workflow-spec-together (agent-shell-workflow-get 'group-create-commit)))
-  (should (agent-shell-workflow-spec-together (agent-shell-workflow-get 'group-create-commit-series)))
+  (should (agent-shell-workflow-spec-serial (agent-shell-workflow-get 'group-create-commit)))
+  (should (agent-shell-workflow-spec-serial (agent-shell-workflow-get 'group-create-commit-series)))
   (asw-test/isolate
    (agent-shell-workflow-define test-together-spec
      :template "{{repos}}"
@@ -4043,6 +4043,135 @@ and prompt is enqueued for target shell."
                                     (expand-file-name "/tmp/r2")
                                     (expand-file-name "/tmp/r3"))
                               nil))))))))
+
+(ert-deftest agent-shell-workflow/dispatch-group-serial-chains-via-queue ()
+  "Serial group dispatch queues per-repo shells, skips clean ones, and unblocks on done."
+  (let ((spec (agent-shell-workflow-get 'group-create-commit-series)))
+    (asw-test/with-repo-dirs (dir-a dir-clean dir-b)
+      (asw-test/isolate
+       (setf (map-elt agent-shell-workflow-registry 'group-create-commit-series) spec)
+       (let* ((buf-a (generate-new-buffer "asw-serial-a"))
+            (buf-b (generate-new-buffer "asw-serial-b"))
+            (items (make-hash-table :test #'equal))
+            (counter 0)
+            (dispatched-bufs nil)
+            (agent-shell-workflow--serial-chains (make-hash-table :test #'equal)))
+       (unwind-protect
+           (cl-letf (((symbol-function 'agent-shell-workflow--shell-buffers)
+                      (lambda (dir &rest _)
+                        (let ((c (file-truename dir)))
+                          (cond
+                           ((equal c (file-truename dir-a)) (list buf-a))
+                           ((equal c (file-truename dir-b)) (list buf-b))
+                           (t nil)))))
+                     ((symbol-function 'agent-shell-workflow-library--git-output)
+                      (lambda (&rest args)
+                        (if (equal (file-truename default-directory) (file-truename dir-clean))
+                            ""
+                          (cond
+                           ((member "status" args) " M x.el")
+                           ((member "diff" args) "+change")
+                           ((member "--oneline" args) "abc feat: x")
+                           ((member "--abbrev-ref" args) "main")
+                           (t "")))))
+                     ((symbol-function 'agent-shell-workflow--gather-async)
+                      (lambda (pairs cb &optional _dir)
+                        (funcall
+                         cb
+                         (seq-map
+                          (lambda (p)
+                            (let* ((key (car p))
+                                   (root (car key))
+                                   (kind (cdr key)))
+                              (cons key
+                                    (if (equal (file-truename root) (file-truename dir-clean))
+                                        ""
+                                      (pcase kind
+                                        (:status " M x.el")
+                                        (:diff "+change")
+                                        (:log "abc feat: x")
+                                        (:branch "main")
+                                        (_ ""))))))
+                          pairs))))
+                     ((symbol-function 'agent-shell-queue--enqueue-args)
+                      (lambda (args kind buf)
+                        (setq counter (1+ counter))
+                        (let ((item (agent-shell-queue--make-item args nil kind)))
+                          (setf (agent-shell-queue-item-id item) (format "q%d" counter))
+                          (puthash (agent-shell-queue-item-id item) (cons (buffer-name buf) item) items)
+                          item)))
+                     ((symbol-function 'agent-shell-queue--item-by-id)
+                      (lambda (id) (gethash id items)))
+                     ((symbol-function 'agent-shell-queue--save) #'ignore)
+                     ((symbol-function 'agent-shell-queue--refresh-buffer) #'ignore)
+                     ((symbol-function 'agent-shell-queue--send-next-for-buffer)
+                      (lambda (buf) (push (buffer-name buf) dispatched-bufs))))
+             (let ((res (agent-shell-workflow-dispatch-group
+                         'group-create-commit-series (list dir-a dir-clean dir-b))))
+               (should (= (length res) 3))
+               (should (equal (cdr (assoc dir-a res)) "q1"))
+               (should (null (cdr (assoc dir-clean res))))
+               (should (equal (cdr (assoc dir-b res)) "q2"))
+               ;; Item 1 is active and immediately scheduled for buf-a.
+               (should (eq (agent-shell-queue-item-status (cdr (gethash "q1" items))) 'active))
+               (should (equal dispatched-bufs (list (buffer-name buf-a))))
+               ;; Item 2 is blocked.dep waiting on Item 1.
+               (should (eq (agent-shell-queue-item-status (cdr (gethash "q2" items))) 'blocked.dep))
+               ;; Completing Item 1 unblocks Item 2 and dispatches buf-b.
+               (setf (agent-shell-queue-item-status (cdr (gethash "q1" items))) 'done)
+               (agent-shell-workflow--on-queue-item-done
+                (buffer-name buf-a) (cdr (gethash "q1" items)))
+               (should (eq (agent-shell-queue-item-status (cdr (gethash "q2" items))) 'active))
+               (should (equal (car dispatched-bufs) (buffer-name buf-b)))))
+         (kill-buffer buf-a)
+         (kill-buffer buf-b)))))))
+
+(ert-deftest agent-shell-workflow/queue-target-bypasses-debounce-and-dispatches-idle ()
+  "Explicit :queue target does not drop rapid repeats and triggers idle dispatch."
+  (asw-test/isolate
+   (let* ((buf (generate-new-buffer "asw-queue-idle"))
+          (enqueued 0)
+          (sent 0)
+          (agent-shell-workflow-debounce-interval 60.0))
+     (agent-shell-workflow-define test-queue-rapid
+       :template "run {{args.n}}"
+       :target :queue)
+     (unwind-protect
+         (cl-letf (((symbol-function 'agent-shell-workflow--shell-buffers)
+                    (lambda (&rest _) (list buf)))
+                   ((symbol-function 'agent-shell-workflow--buffer-busy-p)
+                    (lambda (_) nil))
+                   ((symbol-function 'agent-shell-queue--enqueue-args)
+                    (lambda (_args _kind target-buf)
+                      (should (eq target-buf buf))
+                      (setq enqueued (1+ enqueued))
+                      (agent-shell-queue--make-item "x" nil 'workflow)))
+                   ((symbol-function 'agent-shell-queue--send-next-for-buffer)
+                    (lambda (b)
+                      (should (eq b buf))
+                      (setq sent (1+ sent)))))
+           (agent-shell-workflow-dispatch 'test-queue-rapid :args '(:n "1") :context-dir "/tmp")
+           (agent-shell-workflow-dispatch 'test-queue-rapid :args '(:n "2") :context-dir "/tmp")
+           (should (= enqueued 2))
+           (should (= sent 2)))
+       (kill-buffer buf)))))
+
+(ert-deftest agent-shell-workflow/dispatch-group-iterate-continues-on-skip-or-error ()
+  "Iterate group dispatch does not drop remaining repos when one skips or errors."
+  (asw-test/isolate
+   (let (seen)
+     (cl-letf (((symbol-function 'agent-shell-workflow-dispatch)
+                (lambda (_id &rest keys)
+                  (let ((dir (plist-get keys :context-dir)))
+                    (push dir seen)
+                    (cond
+                     ((equal dir "/tmp/skip") (agent-shell-workflow-skip "clean"))
+                     ((equal dir "/tmp/err") (user-error "boom"))
+                     (t 'ok))))))
+       (let ((res (agent-shell-workflow-dispatch-group
+                   'x '("/tmp/skip" "/tmp/err" "/tmp/ok") :together nil :serial nil)))
+         (should (equal (nreverse seen) '("/tmp/skip" "/tmp/err" "/tmp/ok")))
+         (should (equal res '(("/tmp/skip" . nil) ("/tmp/err" . nil) ("/tmp/ok" . ok)))))))))
 
 (provide 'test-agent-shell-workflow)
 

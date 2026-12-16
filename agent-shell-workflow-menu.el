@@ -40,6 +40,7 @@
 (declare-function agent-shell-workflow-dispatch-group "agent-shell-workflow")
 (declare-function agent-shell-workflow-resolve-repo-group "agent-shell-workflow")
 (declare-function agent-shell-workflow-spec-together "agent-shell-workflow" (spec))
+(declare-function agent-shell-workflow-spec-serial "agent-shell-workflow" (spec))
 (declare-function agent-shell-workflow-dispatch-worktrees "agent-shell-workflow-workspace-actions")
 (declare-function agent-shell-workflow-workspace-preview "agent-shell-workflow-workspace-actions")
 (declare-function agent-shell-workflow-operation-list "agent-shell-workflow-operations")
@@ -232,7 +233,8 @@ via ACR (choosing any open shell, a new shell in repo, or the queue)."
   (interactive (list nil current-prefix-arg))
   (let* ((spec (agent-shell-workflow-read category))
          (id (agent-shell-workflow-spec-id spec)))
-    (if (agent-shell-workflow-spec-together spec)
+    (if (or (agent-shell-workflow-spec-together spec)
+            (agent-shell-workflow-spec-serial spec))
         (let ((repos (agent-shell-workflow-read-repositories
                       (format "Repositories or @group for `%s' (empty for current): " id))))
           (apply #'agent-shell-workflow-dispatch-group

@@ -53,8 +53,15 @@
 (declare-function agent-shell-queue--enqueue-args "agent-shell-queue")
 (declare-function agent-shell-queue-register-item-type "agent-shell-queue")
 (declare-function agent-shell-queue--agent-shell-buffer-p "agent-shell-queue")
+(declare-function agent-shell-queue-item-id "agent-shell-queue")
+(declare-function agent-shell-queue-item-status "agent-shell-queue")
 (declare-function agent-shell-queue-item-args "agent-shell-queue")
+(declare-function agent-shell-queue--item-by-id "agent-shell-queue")
 (declare-function agent-shell-queue--has-running-item-p "agent-shell-queue")
+(declare-function agent-shell-queue--send-next-for-buffer "agent-shell-queue")
+(declare-function agent-shell-queue--save "agent-shell-queue")
+(declare-function agent-shell-queue--refresh-buffer "agent-shell-queue")
+(defvar agent-shell-queue-item-done-hook)
 (declare-function shell-maker-busy "shell-maker")
 (declare-function agent-shell--active-requests-p "agent-shell")
 (declare-function agent-shell-workflow--workspace-turn-start
@@ -427,6 +434,11 @@ Requires a clear operation defined for the target shell type/agent.")
    nil
    :documentation
    "When non-nil, `agent-shell-workflow-dispatch-group' runs once with `:repos'.")
+  (serial
+   nil
+   :documentation
+   "When non-nil, `agent-shell-workflow-dispatch-group' runs repos serially.
+Each repository is queued against its own shell via `agent-shell-queue'.")
   (variants
    nil
    :documentation "List of variant definitions for this workflow."))
@@ -532,7 +544,7 @@ POLICY can be a keyword or symbol."
        ((equal name "prompt") 'prompt)
        (t (intern name))))))
 
-(cl-defun agent-shell-workflow-register (&key id doc category args pre-op template submit target post-op clear clear-before variants shell-reuse new-shell-providers providers buffer-display display together)
+(cl-defun agent-shell-workflow-register (&key id doc category args pre-op template submit target post-op clear clear-before variants shell-reuse new-shell-providers providers buffer-display display together serial)
   "Register a workflow spec.
 The spec is built from ID, DOC, CATEGORY, ARGS, PRE-OP,
 TEMPLATE, SUBMIT, TARGET, POST-OP, CLEAR (or CLEAR-BEFORE), and VARIANTS.
@@ -540,6 +552,8 @@ SHELL-REUSE specifies reuse behavior (\\='always, \\='prompt, \\='new).
 NEW-SHELL-PROVIDERS (or PROVIDERS) specifies preferred/allowed shell providers.
 BUFFER-DISPLAY (or DISPLAY) specifies `:foreground', `:background',
 or `:display'.  TOGETHER non-nil defaults group dispatches to one session.
+SERIAL non-nil defaults group dispatches to serial execution across per-repo
+shells via `agent-shell-queue'.
 Re-registering an existing ID replaces the entry."
   (unless id
     (error "Agent-shell-workflow: `:id' is required"))
@@ -555,6 +569,7 @@ Re-registering an existing ID replaces the entry."
                 :target effective-target :post-op post-op
                 :clear (or clear clear-before)
                 :together together
+                :serial serial
                 :variants variants
                 :shell-reuse effective-shell-reuse
                 :new-shell-providers effective-providers
@@ -593,6 +608,9 @@ Re-registering an existing ID replaces the entry."
            :together (if (plist-member (cdr var-spec) :together)
                          (plist-get (cdr var-spec) :together)
                        together)
+           :serial (if (plist-member (cdr var-spec) :serial)
+                       (plist-get (cdr var-spec) :serial)
+                     serial)
            :shell-reuse (agent-shell-workflow--normalize-shell-reuse
                          (or (plist-get (cdr var-spec) :shell-reuse) shell-reuse))
            :new-shell-providers (or (plist-get (cdr var-spec) :new-shell-providers)
@@ -608,8 +626,8 @@ Re-registering an existing ID replaces the entry."
   "Define and register a prompt workflow named ID.
 KEYS is a plist accepting the same keys as `agent-shell-workflow-register'
 \(:doc :category :args :pre-op :template :submit :target :post-op
- :clear :clear-before :together :variants :shell-reuse :new-shell-providers
- :providers :buffer-display :display).
+ :clear :clear-before :together :serial :variants :shell-reuse
+ :new-shell-providers :providers :buffer-display :display).
 :args, :variants, :target, :shell-reuse, :buffer-display, and
 :new-shell-providers accept quoted or bare symbols and are quoted
 automatically."
@@ -728,12 +746,13 @@ reports REASON with `message', never calls the pre-op's callback, and
 therefore renders and submits nothing."
   (signal 'agent-shell-workflow-skip (list (or reason "nothing to do"))))
 
-(defun agent-shell-workflow-exec-pre (spec ctx callback)
+(defun agent-shell-workflow-exec-pre (spec ctx callback &optional on-skip)
   "Run SPEC's pre-op against CTX, then call CALLBACK with the updated ctx.
 When SPEC has no pre-op, CALLBACK is invoked with CTX unchanged.
 A pre-op of arity 1 is treated as synchronous and must return the updated
 ctx; a pre-op of arity 2 is treated as asynchronous and must itself call
-its callback argument with the updated ctx."
+its callback argument with the updated ctx.
+When ON-SKIP is non-nil, call it with the skip reason when skipped."
   (let ((pre-op (agent-shell-workflow-spec-pre-op spec)))
     (if (null pre-op)
         (funcall callback ctx)
@@ -743,13 +762,15 @@ its callback argument with the updated ctx."
             (condition-case skip
                 (funcall pre-op ctx callback)
               (agent-shell-workflow-skip
-               (message "Workflow skipped: %s" (cadr skip))))
+               (message "Workflow skipped: %s" (cadr skip))
+               (when on-skip (funcall on-skip (cadr skip)))))
           ;; Only the pre-op itself is guarded; CALLBACK runs outside the
           ;; handler so downstream errors are not mistaken for skips.
           (let ((result (condition-case skip
                             (list (funcall pre-op ctx))
                           (agent-shell-workflow-skip
                            (message "Workflow skipped: %s" (cadr skip))
+                           (when on-skip (funcall on-skip (cadr skip)))
                            nil))))
             (when result
               (funcall callback (car result)))))))))
@@ -1372,31 +1393,61 @@ prompts the user with `y-or-n-p'.  Returns one of `queue', `wait',
     (vconcat (mapcar #'agent-shell-workflow--sanitize-for-serialization obj)))
    (t obj)))
 
-(defun agent-shell-workflow--enqueue-for-buffer (spec ctx shell-buffer submit)
-  "Add prompt for SPEC, CTX, and SUBMIT to `agent-shell-queue'; for SHELL-BUFFER.
+(defun agent-shell-workflow--set-queue-item-status (item status)
+  "Set `agent-shell-queue' ITEM status to STATUS without compile-time coupling."
+  (when (recordp item)
+    (when-let* ((offset (and (fboundp 'cl-struct-slot-offset)
+                             (ignore-errors
+                               (cl-struct-slot-offset 'agent-shell-queue-item 'status)))))
+      (aset item offset status))))
+
+(defun agent-shell-workflow--enqueue-for-buffer (spec ctx shell-buffer submit &optional initial-status)
+  "Add prompt for SPEC, CTX, and SUBMIT to `agent-shell-queue' for SHELL-BUFFER.
+When INITIAL-STATUS is non-nil (for example `blocked.dep'), set the queued
+item's status accordingly instead of triggering immediate dispatch.
 Signals a `user-error' if `agent-shell-queue' is not available."
   (if (fboundp 'agent-shell-queue--enqueue-args)
-      (let* ((buf (cond
-                   ((bufferp shell-buffer) shell-buffer)
-                   ((stringp shell-buffer) (get-buffer shell-buffer))
-                   (t shell-buffer)))
+      (let* ((dir (or (plist-get ctx :shell-dir) (plist-get ctx :context-dir)))
+             (providers (or (plist-get ctx :new-shell-providers)
+                            (and spec (agent-shell-workflow-spec-new-shell-providers spec))))
+             (buf (or (cond
+                       ((bufferp shell-buffer) shell-buffer)
+                       ((stringp shell-buffer) (get-buffer shell-buffer))
+                       (t nil))
+                      (when dir
+                        (let ((bufs (agent-shell-workflow--shell-buffers
+                                     dir (plist-get ctx :shell-dir))))
+                          (or (agent-shell-workflow--match-buffer-provider bufs providers)
+                              (car bufs))))))
              (buf-name (cond
                         ((bufferp buf) (buffer-name buf))
                         ((stringp shell-buffer) shell-buffer)
-                        (t (format "%s" shell-buffer))))
+                        (t (format "%s" (or buf shell-buffer)))))
              (rendered (or (plist-get ctx :rendered)
-                        (agent-shell-workflow-render (agent-shell-workflow-spec-template spec) ctx))))
-        (agent-shell-queue--enqueue-args
-         (prin1-to-string (list :workflow-id (agent-shell-workflow-spec-id spec)
-                                :rendered rendered
-                                :ctx (agent-shell-workflow--sanitize-for-serialization ctx)
-                                :submit submit))
-         'workflow
-         buf)
+                           (agent-shell-workflow-render (agent-shell-workflow-spec-template spec) ctx)))
+             (item (agent-shell-queue--enqueue-args
+                    (prin1-to-string (list :workflow-id (agent-shell-workflow-spec-id spec)
+                                           :rendered rendered
+                                           :ctx (agent-shell-workflow--sanitize-for-serialization ctx)
+                                           :submit submit))
+                    'workflow
+                    buf)))
+        (when (and initial-status item)
+          (agent-shell-workflow--set-queue-item-status item initial-status)
+          (when (fboundp 'agent-shell-queue--save)
+            (agent-shell-queue--save))
+          (when (fboundp 'agent-shell-queue--refresh-buffer)
+            (agent-shell-queue--refresh-buffer)))
+        (when (and (memq initial-status '(nil active))
+                   (bufferp buf)
+                   (buffer-live-p buf)
+                   (not (agent-shell-workflow--buffer-busy-p buf))
+                   (fboundp 'agent-shell-queue--send-next-for-buffer))
+          (agent-shell-queue--send-next-for-buffer buf))
         (message "Added workflow `%s' to queue for %s"
                  (agent-shell-workflow-spec-id spec)
                  buf-name)
-        t)
+        (or item t))
     (user-error "Cannot enqueue prompt: `agent-shell-queue' is not available")))
 
 (defun agent-shell-workflow--defer-until-turn-complete (shell-buffer callback)
@@ -1544,7 +1595,8 @@ or extracts buffer substring directly."
                                             shell-dir workspace manifest
                                             operation-id target-id operation-generation
                                             shell-reuse new-shell-providers providers
-                                            buffer-display display &allow-other-keys)
+                                            buffer-display display no-debounce
+                                            &allow-other-keys)
   "Instantiate the workflow ID and dispatch it.
 ARGS is a plist supplying template values; missing required args
 are read interactively.
@@ -1603,36 +1655,38 @@ a `display-buffer' action alist, or a function."
                (or (file-remote-p resource-dir)
                    (not (file-directory-p resource-dir))))
       (user-error "Shell resource must be an available local directory: %s" resource-dir))
-    (if (and agent-shell-workflow-debounce-interval
-             last-time
-             (< (- now last-time) agent-shell-workflow-debounce-interval))
-        (progn
-          (message "Workflow `%s' was just dispatched for %s; ignoring duplicate request"
-                   id (file-name-nondirectory (directory-file-name canon-dir)))
-          nil)
-      (when agent-shell-workflow-debounce-interval
-        (setf (map-elt agent-shell-workflow--in-flight-dispatches debounce-key) now))
-      (let* ((raw-target (agent-shell-workflow--normalize-target
-                          (or target (agent-shell-workflow-spec-target spec))))
-             (effective-display
-              (agent-shell-workflow--resolve-display
-               buffer-display display
-               (and spec (agent-shell-workflow-spec-buffer-display spec))))
-             (effective-shell-reuse
-              (agent-shell-workflow--normalize-shell-reuse
-               (or shell-reuse
-                   (and spec (agent-shell-workflow-spec-shell-reuse spec)))))
-             (effective-providers
-              (or new-shell-providers providers
-                  (and spec (agent-shell-workflow-spec-new-shell-providers spec))))
-             (initial-target (agent-shell-workflow--resolve-target raw-target shell-directory))
-             (effective-submit (if (null submit)
-                                   (agent-shell-workflow-spec-submit spec)
-                                 submit))
-             shell-buffer
-             chosen-config
-             (resolved-target initial-target)
-             busy-action)
+    (let* ((raw-target (agent-shell-workflow--normalize-target
+                        (or target (agent-shell-workflow-spec-target spec))))
+           (bypass-debounce (or no-debounce (eq raw-target :queue))))
+      (if (and (not bypass-debounce)
+               agent-shell-workflow-debounce-interval
+               last-time
+               (< (- now last-time) agent-shell-workflow-debounce-interval))
+          (progn
+            (message "Workflow `%s' was just dispatched for %s; ignoring duplicate request"
+                     id (file-name-nondirectory (directory-file-name canon-dir)))
+            nil)
+        (when agent-shell-workflow-debounce-interval
+          (setf (map-elt agent-shell-workflow--in-flight-dispatches debounce-key) now))
+        (let* ((effective-display
+                (agent-shell-workflow--resolve-display
+                 buffer-display display
+                 (and spec (agent-shell-workflow-spec-buffer-display spec))))
+               (effective-shell-reuse
+                (agent-shell-workflow--normalize-shell-reuse
+                 (or shell-reuse
+                     (and spec (agent-shell-workflow-spec-shell-reuse spec)))))
+               (effective-providers
+                (or new-shell-providers providers
+                    (and spec (agent-shell-workflow-spec-new-shell-providers spec))))
+               (initial-target (agent-shell-workflow--resolve-target raw-target shell-directory))
+               (effective-submit (if (null submit)
+                                     (agent-shell-workflow-spec-submit spec)
+                                   submit))
+               shell-buffer
+               chosen-config
+               (resolved-target initial-target)
+               busy-action)
         ;; 1. Resolve target shell and upfront busy handling before preflight
         (let ((cur-target initial-target)
               (done nil))
@@ -1738,20 +1792,33 @@ a `display-buffer' action alist, or a function."
         ;; 2. Additional preflight clarifications and argument collection
         (let ((collected-args (agent-shell-workflow--collect-args spec args)))
           ;; 3. Create the shell buffer now if needed
-          (if (eq resolved-target :session-new)
-              (progn
-                (setq shell-buffer (agent-shell-workflow--call-create-shell shell-directory chosen-config effective-display)
-                      resolved-target shell-buffer)
-                (when (buffer-live-p shell-buffer)
-                  (unless noninteractive
-                    (agent-shell-workflow--show-buffer shell-buffer effective-display))
-                  (message "Created agent-shell `%s' for workflow `%s'"
-                           (buffer-name shell-buffer) id)))
+          (cond
+           ((eq resolved-target :session-new)
+            (setq shell-buffer (agent-shell-workflow--call-create-shell shell-directory chosen-config effective-display)
+                  resolved-target shell-buffer)
+            (when (buffer-live-p shell-buffer)
+              (unless noninteractive
+                (agent-shell-workflow--show-buffer shell-buffer effective-display))
+              (message "Created agent-shell `%s' for workflow `%s'"
+                       (buffer-name shell-buffer) id)))
+           ((and (eq resolved-target :queue) (null shell-buffer))
+            (let ((bufs (agent-shell-workflow--shell-buffers shell-directory resource-dir)))
+              (setq shell-buffer
+                    (or (agent-shell-workflow--match-buffer-provider bufs effective-providers)
+                        (car bufs))))
+            (when (and (null shell-buffer)
+                       (or (not noninteractive)
+                           (bound-and-true-p agent-shell-workflow-test-mode)))
+              (when (and (null chosen-config) effective-providers)
+                (setq chosen-config (agent-shell-workflow--resolve-provider-config effective-providers)))
+              (setq shell-buffer
+                    (agent-shell-workflow--call-create-shell shell-directory chosen-config :background))))
+           (t
             (when (and (buffer-live-p shell-buffer)
                        (not (eq busy-action 'queue))
                        (agent-shell-workflow-spec-clear spec)
                        (not (agent-shell-workflow--fresh-shell-p shell-buffer)))
-              (agent-shell-workflow--maybe-clear-reused-buffer shell-buffer spec)))
+              (agent-shell-workflow--maybe-clear-reused-buffer shell-buffer spec))))
 
           ;; 4. Non-blocking preflight execution
           (agent-shell-workflow--validate-shell-directory shell-buffer resource-dir)
@@ -1789,7 +1856,7 @@ a `display-buffer' action alist, or a function."
                         (rendered (agent-shell-workflow-render (agent-shell-workflow-spec-template spec) merged-ctx))
                         (ctx-with-rendered (plist-put merged-ctx :rendered rendered)))
                    ;; 5. Insert rendered prompt & submit
-                   (agent-shell-workflow--dispatch-rendered spec ctx-with-rendered resolved-target effective-submit effective-dir)))))))))))
+                   (agent-shell-workflow--dispatch-rendered spec ctx-with-rendered resolved-target effective-submit effective-dir))))))))))))
 
 ;; ─────────────────────────────────────────────────────────────────────────────
 ;; Repository groups
@@ -1820,6 +1887,161 @@ Signals `user-error' if GROUP cannot be resolved."
    (t
     (user-error "Unknown or invalid repository group: %S" group))))
 
+(defvar agent-shell-workflow--serial-chains (make-hash-table :test #'equal)
+  "Map predecessor queue item ID to (:next-id ID :next-buf BUF-NAME :dir DIR).")
+
+(defun agent-shell-workflow--advance-serial-chain (completed-id)
+  "Unblock and dispatch the queued workflow item chained after COMPLETED-ID."
+  (when-let* ((entry (and completed-id
+                          (gethash completed-id agent-shell-workflow--serial-chains))))
+    (remhash completed-id agent-shell-workflow--serial-chains)
+    (let* ((next-id (plist-get entry :next-id))
+           (next-buf-name (plist-get entry :next-buf))
+           (pair (and next-id
+                      (fboundp 'agent-shell-queue--item-by-id)
+                      (agent-shell-queue--item-by-id next-id)))
+           (next-item (cdr pair))
+           (buf (and next-buf-name (get-buffer next-buf-name))))
+      (when (and next-item
+                 (fboundp 'agent-shell-queue-item-status)
+                 (eq (agent-shell-queue-item-status next-item) 'blocked.dep))
+        (agent-shell-workflow--set-queue-item-status next-item 'active)
+        (when (fboundp 'agent-shell-queue--save)
+          (agent-shell-queue--save))
+        (when (fboundp 'agent-shell-queue--refresh-buffer)
+          (agent-shell-queue--refresh-buffer))
+        (when (and (buffer-live-p buf)
+                   (fboundp 'agent-shell-queue--send-next-for-buffer))
+          (agent-shell-queue--send-next-for-buffer buf))))))
+
+(defun agent-shell-workflow--on-queue-item-done (_buf-name item)
+  "Advance any serial workflow item chained after completed queue ITEM."
+  (when-let* ((id (and item
+                       (if (fboundp 'agent-shell-queue-item-id)
+                           (agent-shell-queue-item-id item)
+                         (plist-get item :id)))))
+    (agent-shell-workflow--advance-serial-chain id)))
+
+(defun agent-shell-workflow--dispatch-group-serial (id spec repos keys group-display)
+  "Dispatch workflow ID serially across REPOS using `agent-shell-queue'.
+Each repository runs in its own shell buffer, chained via `blocked.dep'
+so the next repository starts only after the previous item completes."
+  (unless (and (fboundp 'agent-shell-queue--enqueue-args)
+               (fboundp 'agent-shell-queue-item-id))
+    (user-error "Serial group dispatch requires `agent-shell-queue'"))
+  (let* ((collected-args (agent-shell-workflow--collect-args spec (plist-get keys :args)))
+         (effective-submit (if (plist-member keys :submit)
+                               (plist-get keys :submit)
+                             (or (agent-shell-workflow-spec-submit spec) t)))
+         (effective-providers (or (plist-get keys :new-shell-providers)
+                                  (plist-get keys :providers)
+                                  (agent-shell-workflow-spec-new-shell-providers spec)))
+         (shared-config (when effective-providers
+                          (agent-shell-workflow--resolve-provider-config effective-providers)))
+         (prev-item-id nil)
+         (shown nil)
+         (results nil))
+    (cl-labels
+        ((resolve-shell-for-dir (dir repo-display)
+           (let ((bufs (agent-shell-workflow--shell-buffers dir nil)))
+             (or (agent-shell-workflow--match-buffer-provider bufs effective-providers)
+                 (car bufs)
+                 (progn
+                   (when (and (null shared-config)
+                              (or (not noninteractive)
+                                  (bound-and-true-p agent-shell-workflow-test-mode))
+                              (fboundp 'agent-shell-select-config))
+                     (setq shared-config
+                           (agent-shell-select-config :prompt "Start agent for workflow: ")))
+                   (agent-shell-workflow--call-create-shell dir shared-config repo-display)))))
+         (step (remaining)
+           (when remaining
+             (let* ((dir (car remaining))
+                    (rest (cdr remaining))
+                    (canon-dir (agent-shell-workflow--canonicalize-dir dir))
+                    (repo-display (cond
+                                   ((eq group-display :background) :background)
+                                   (shown :background)
+                                   ((eq group-display :foreground) :display)
+                                   (t group-display)))
+                    (initial-ctx (list :args collected-args
+                                       :submit effective-submit
+                                       :context-dir dir
+                                       :repos (list canon-dir)
+                                       :buffer-display repo-display
+                                       :new-shell-providers effective-providers))
+                    (default-directory dir)
+                    (advanced nil))
+               (cl-labels ((advance-once ()
+                             (unless advanced
+                               (setq advanced t)
+                               (step rest))))
+                 (condition-case err
+                     (agent-shell-workflow-exec-pre
+                      spec
+                      (plist-put (copy-sequence initial-ctx) :on-skip
+                                 (lambda (_reason)
+                                   (push (cons dir nil) results)
+                                   (advance-once)))
+                      (lambda (updated-ctx)
+                        (condition-case inner-err
+                            (let* ((merged-ctx (let ((c (copy-sequence initial-ctx))
+                                                     (rem updated-ctx))
+                                                 (while rem
+                                                   (setq c (plist-put c (car rem) (cadr rem)))
+                                                   (setq rem (cddr rem)))
+                                                 c))
+                                   (effective-dir (or (plist-get merged-ctx :context-dir) dir))
+                                   (default-directory effective-dir)
+                                   (shell-buf (resolve-shell-for-dir effective-dir repo-display))
+                                   (rendered (agent-shell-workflow-render
+                                              (agent-shell-workflow-spec-template spec)
+                                              merged-ctx))
+                                   (ctx-with-rendered
+                                    (thread-first merged-ctx
+                                      (plist-put :shell-buffer shell-buf)
+                                      (plist-put :target shell-buf)
+                                      (plist-put :rendered rendered)))
+                                   (wait-prev prev-item-id)
+                                   (item (agent-shell-workflow--enqueue-for-buffer
+                                          spec ctx-with-rendered shell-buf effective-submit
+                                          (if wait-prev 'blocked.dep 'active)))
+                                   (item-id (and item
+                                                 (fboundp 'agent-shell-queue-item-id)
+                                                 (ignore-errors (agent-shell-queue-item-id item)))))
+                              (when (and wait-prev item-id)
+                                (puthash wait-prev
+                                         (list :next-id item-id
+                                               :next-buf (buffer-name shell-buf)
+                                               :dir effective-dir)
+                                         agent-shell-workflow--serial-chains)
+                                (let ((prev-pair (and (fboundp 'agent-shell-queue--item-by-id)
+                                                      (agent-shell-queue--item-by-id wait-prev))))
+                                  (when (or (null prev-pair)
+                                            (and (fboundp 'agent-shell-queue-item-status)
+                                                 (eq (agent-shell-queue-item-status (cdr prev-pair)) 'done)))
+                                    (agent-shell-workflow--advance-serial-chain wait-prev))))
+                              (when item-id
+                                (setq prev-item-id item-id))
+                              (setq shown (or shown (not (eq repo-display :background))))
+                              (push (cons dir (or item-id t)) results)
+                              (advance-once))
+                          (error
+                           (message "Workflow `%s' failed for %s: %s"
+                                    id dir (error-message-string inner-err))
+                           (push (cons dir nil) results)
+                           (advance-once))))
+                      (lambda (_reason)
+                        (push (cons dir nil) results)
+                        (advance-once)))
+                   (error
+                    (message "Workflow `%s' failed for %s: %s"
+                             id dir (error-message-string err))
+                    (push (cons dir nil) results)
+                    (advance-once))))))))
+      (step repos))
+    (nreverse results)))
+
 (cl-defun agent-shell-workflow-dispatch-group (id group &rest keys)
   "Dispatch workflow ID across the repositories in GROUP.
 GROUP is a symbol in `agent-shell-workflow-repo-groups' or a list
@@ -1830,10 +2052,13 @@ workflow is dispatched once per repository (iterate mode), overriding
 repository's shell is displayed (a `:foreground' display is downgraded to
 `:display' so focus is not stolen); the rest are backgrounded so a large
 group does not pop one window per repository.
-With the key `:together' non-nil, the workflow is dispatched once with
-every repository in `:repos' (the first is the context directory), for
-tasks that must see all repositories at the same time; the display is
-used as given.
+With `:together' non-nil, the workflow is dispatched once with every
+repository in `:repos' (the first is the context directory), for tasks
+that must see all repositories at the same time; the display is used as
+given.
+With `:serial' non-nil (or when the spec sets `:serial t' or `:target :queue'
+is passed), repositories are queued serially across independent per-repo
+shells via `agent-shell-queue'.
 With `:workspace', delegate the resolved checkout selection to
 `agent-shell-workflow-dispatch-worktrees' with the selected resource policy.
 Returns an alist mapping each dispatched directory to its dispatch
@@ -1844,7 +2069,14 @@ repository in `:together' mode."
          (together (if (plist-member keys :together)
                        (plist-get keys :together)
                      (and spec (agent-shell-workflow-spec-together spec))))
-         (keys (map-delete (copy-sequence keys) :together))
+         (serial (if (plist-member keys :serial)
+                     (plist-get keys :serial)
+                   (and (not together)
+                        (or (and spec (agent-shell-workflow-spec-serial spec))
+                            (eq (agent-shell-workflow--normalize-target
+                                 (plist-get keys :target))
+                                :queue)))))
+         (keys (map-delete (map-delete (copy-sequence keys) :together) :serial))
          (group-display
           (agent-shell-workflow--resolve-display
            (plist-get keys :buffer-display)
@@ -1857,9 +2089,11 @@ repository in `:together' mode."
       (apply #'agent-shell-workflow-dispatch-worktrees id repos
              (plist-put keys :together together)))
      (together
-        (list (cons (car repos)
-                    (apply #'agent-shell-workflow-dispatch id
-                           (plist-put (copy-sequence keys) :repos repos)))))
+      (list (cons (car repos)
+                  (apply #'agent-shell-workflow-dispatch id
+                         (plist-put (copy-sequence keys) :repos repos)))))
+     (serial
+      (agent-shell-workflow--dispatch-group-serial id spec repos keys group-display))
      (t
       (dolist (dir repos (nreverse results))
         (let* ((repo-display (cond
@@ -1871,7 +2105,15 @@ repository in `:together' mode."
                                  (plist-put :context-dir dir)
                                  (plist-put :display repo-display)
                                  (plist-put :buffer-display repo-display)))
-               (res (apply #'agent-shell-workflow-dispatch id effective-keys)))
+               (res (condition-case err
+                        (apply #'agent-shell-workflow-dispatch id effective-keys)
+                      (agent-shell-workflow-skip
+                       (message "Workflow `%s' skipped for %s: %s" id dir (cadr err))
+                       nil)
+                      (error
+                       (message "Workflow `%s' failed for %s: %s"
+                                id dir (error-message-string err))
+                       nil))))
           (setq shown (or shown (not (eq repo-display :background))))
           (push (cons dir res) results)))))))
 
@@ -1923,6 +2165,8 @@ SPEC, CTX, TARGET and SUBMIT are as for dispatch target functions."
   (add-hook 'agent-shell-workflow-dispatch-target-functions
             #'agent-shell-workflow--queue-target-handler)
   (when (fboundp 'agent-shell-queue-register-item-type)
+    (add-hook 'agent-shell-queue-item-done-hook
+              #'agent-shell-workflow--on-queue-item-done)
     (agent-shell-queue-register-item-type
      :kind 'workflow
      :label "workflow"
