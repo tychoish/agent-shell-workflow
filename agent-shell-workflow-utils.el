@@ -75,6 +75,31 @@ via `agent-shell-workflow-library--shell` and stored under CTX-KEY."
   (dolist (pair pairs ctx)
     (plist-put ctx (car pair) (apply #'agent-shell-workflow-library--shell (cdr pair)))))
 
+(declare-function agent-shell-workflow-resolve-repo-group "agent-shell-workflow")
+
+;; Shared repository group and git helpers
+(defun agent-shell-workflow-library--resolve-group-repos (ctx)
+  "Resolve repository paths for a group workflow from CTX.
+Checks `:group' in `:args', then `:repos' in CTX, then `:context-dir'."
+  (let ((group (plist-get (plist-get ctx :args) :group)))
+    (cond
+     ((and group (not (equal group "")))
+      (agent-shell-workflow-resolve-repo-group
+       (if (stringp group) (intern group) group)))
+     ((plist-get ctx :repos)
+      (plist-get ctx :repos))
+     (t
+      (list (or (plist-get ctx :context-dir) default-directory))))))
+
+(defun agent-shell-workflow-library--git-dirty-p (status diff)
+  "Return non-nil when Git STATUS or DIFF shows uncommitted changes."
+  (not (and (or (null status)
+                (string-empty-p (string-trim status))
+                (equal status "(clean)"))
+            (or (null diff)
+                (string-empty-p (string-trim diff))
+                (equal diff "(no diff)")))))
+
 ;; Local filesystem helpers for prompt artifacts
 (defun agent-shell-workflow-library--project-root ()
   "Return the root directory of the current project or repository."

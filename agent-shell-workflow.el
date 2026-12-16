@@ -423,6 +423,10 @@ Called on turn completion; see `agent-shell-workflow-exec-post'.")
    :documentation
    "Non-nil to execute context-clearing slash command before dispatching prompt.
 Requires a clear operation defined for the target shell type/agent.")
+  (together
+   nil
+   :documentation
+   "When non-nil, `agent-shell-workflow-dispatch-group' runs once with `:repos'.")
   (variants
    nil
    :documentation "List of variant definitions for this workflow."))
@@ -528,14 +532,14 @@ POLICY can be a keyword or symbol."
        ((equal name "prompt") 'prompt)
        (t (intern name))))))
 
-(cl-defun agent-shell-workflow-register (&key id doc category args pre-op template submit target post-op clear clear-before variants shell-reuse new-shell-providers providers buffer-display display)
+(cl-defun agent-shell-workflow-register (&key id doc category args pre-op template submit target post-op clear clear-before variants shell-reuse new-shell-providers providers buffer-display display together)
   "Register a workflow spec.
 The spec is built from ID, DOC, CATEGORY, ARGS, PRE-OP,
 TEMPLATE, SUBMIT, TARGET, POST-OP, CLEAR (or CLEAR-BEFORE), and VARIANTS.
 SHELL-REUSE specifies reuse behavior (\\='always, \\='prompt, \\='new).
 NEW-SHELL-PROVIDERS (or PROVIDERS) specifies preferred/allowed shell providers.
 BUFFER-DISPLAY (or DISPLAY) specifies `:foreground', `:background',
-or `:display'.
+or `:display'.  TOGETHER non-nil defaults group dispatches to one session.
 Re-registering an existing ID replaces the entry."
   (unless id
     (error "Agent-shell-workflow: `:id' is required"))
@@ -550,6 +554,7 @@ Re-registering an existing ID replaces the entry."
                 :pre-op pre-op :template template :submit submit
                 :target effective-target :post-op post-op
                 :clear (or clear clear-before)
+                :together together
                 :variants variants
                 :shell-reuse effective-shell-reuse
                 :new-shell-providers effective-providers
@@ -585,6 +590,9 @@ Re-registering an existing ID replaces the entry."
            :clear (if (plist-member (cdr var-spec) :clear)
                       (plist-get (cdr var-spec) :clear)
                     (or clear clear-before))
+           :together (if (plist-member (cdr var-spec) :together)
+                         (plist-get (cdr var-spec) :together)
+                       together)
            :shell-reuse (agent-shell-workflow--normalize-shell-reuse
                          (or (plist-get (cdr var-spec) :shell-reuse) shell-reuse))
            :new-shell-providers (or (plist-get (cdr var-spec) :new-shell-providers)
@@ -600,7 +608,7 @@ Re-registering an existing ID replaces the entry."
   "Define and register a prompt workflow named ID.
 KEYS is a plist accepting the same keys as `agent-shell-workflow-register'
 \(:doc :category :args :pre-op :template :submit :target :post-op
- :clear :clear-before :variants :shell-reuse :new-shell-providers
+ :clear :clear-before :together :variants :shell-reuse :new-shell-providers
  :providers :buffer-display :display).
 :args, :variants, :target, :shell-reuse, :buffer-display, and
 :new-shell-providers accept quoted or bare symbols and are quoted
@@ -1832,9 +1840,11 @@ Returns an alist mapping each dispatched directory to its dispatch
 result: one entry per repository, or a single entry for the first
 repository in `:together' mode."
   (let* ((repos (agent-shell-workflow-resolve-repo-group group))
-         (together (plist-get keys :together))
-         (keys (map-delete (copy-sequence keys) :together))
          (spec (agent-shell-workflow-get id))
+         (together (if (plist-member keys :together)
+                       (plist-get keys :together)
+                     (and spec (agent-shell-workflow-spec-together spec))))
+         (keys (map-delete (copy-sequence keys) :together))
          (group-display
           (agent-shell-workflow--resolve-display
            (plist-get keys :buffer-display)

@@ -38,10 +38,16 @@
 (eval-when-compile (require 'agent-shell-workflow))
 
 (declare-function agent-shell-workflow-dispatch-group "agent-shell-workflow")
+(declare-function agent-shell-workflow-resolve-repo-group "agent-shell-workflow")
+(declare-function agent-shell-workflow-spec-together "agent-shell-workflow" (spec))
 (declare-function agent-shell-workflow-dispatch-worktrees "agent-shell-workflow-workspace-actions")
 (declare-function agent-shell-workflow-workspace-preview "agent-shell-workflow-workspace-actions")
 (declare-function agent-shell-workflow-operation-list "agent-shell-workflow-operations")
 (declare-function agent-shell-workflow-operation-read "agent-shell-workflow-operations")
+(declare-function magit-dash-repo-path "magit-dash" (repo))
+(declare-function project-known-project-roots "project" ())
+(defvar agent-shell-workflow-repo-groups)
+(defvar magit-dash-repo-list)
 
 (defvar-local agent-shell-workflow--workspace-status-id nil
   "Operation displayed by the current workspace status buffer.")
@@ -146,6 +152,77 @@ is registered."
      :require-match t
      :history 'agent-shell-workflow-select)))
 
+(defun agent-shell-workflow--repo-completion-candidates ()
+  "Return completion candidates of `@group' names and repository directories."
+  (let* ((groups (seq-map (lambda (entry) (format "@%s" (car entry)))
+                          agent-shell-workflow-repo-groups))
+         (dash-repos (when (and (boundp 'magit-dash-repo-list)
+                                (fboundp 'magit-dash-repo-path))
+                       (seq-map (lambda (repo)
+                                  (directory-file-name
+                                   (expand-file-name (magit-dash-repo-path repo))))
+                                magit-dash-repo-list)))
+         (known-projects (when (fboundp 'project-known-project-roots)
+                           (seq-map (lambda (dir)
+                                      (directory-file-name (expand-file-name dir)))
+                                    (project-known-project-roots))))
+         (cur (directory-file-name (expand-file-name default-directory))))
+    (delete-dups (append groups (list cur) dash-repos known-projects))))
+
+;;;###autoload
+(defun agent-shell-workflow-read-repo-group (&optional prompt)
+  "Prompt for a repository group from `agent-shell-workflow-repo-groups'."
+  (unless agent-shell-workflow-repo-groups
+    (user-error "No repository groups configured in `agent-shell-workflow-repo-groups'"))
+  (let* ((table (seq-map
+                 (lambda (entry)
+                   (let* ((grp-name (car entry))
+                          (grp-repos (cdr entry))
+                          (count (length grp-repos)))
+                     (cons (symbol-name grp-name)
+                           (cons (format "[%d %s: %s]"
+                                         count
+                                         (if (= count 1) "repo" "repos")
+                                         (string-join
+                                          (seq-map #'file-name-nondirectory
+                                                   (seq-take grp-repos 3))
+                                          ", "))
+                                 grp-name))))
+                 agent-shell-workflow-repo-groups))
+         (choice (if (fboundp 'annotated-completing-read)
+                     (annotated-completing-read
+                      table
+                      :prompt (or prompt "Select repository group: ")
+                      :category 'agent-shell-repo-group
+                      :require-match t
+                      :history 'agent-shell-workflow-repo-group-history)
+                   (completing-read (or prompt "Select repository group: ")
+                                    (mapcar #'car table) nil t))))
+    (if (stringp choice) (intern choice) choice)))
+
+;;;###autoload
+(defun agent-shell-workflow-read-repositories (&optional prompt)
+  "Read one or more repository directories or `@group' names via PROMPT.
+Returns an expanded list of unique directory paths, defaulting to
+`(list default-directory)' when input is empty."
+  (let* ((candidates (agent-shell-workflow--repo-completion-candidates))
+         (selected (completing-read-multiple
+                    (or prompt "Repositories or @group (empty for current): ")
+                    candidates nil nil))
+         (resolved
+          (seq-mapcat
+           (lambda (item)
+             (let ((trimmed (string-trim item)))
+               (cond
+                ((string-empty-p trimmed) nil)
+                ((string-prefix-p "@" trimmed)
+                 (agent-shell-workflow-resolve-repo-group
+                  (intern (substring trimmed 1))))
+                (t
+                 (list (expand-file-name trimmed))))))
+           selected)))
+    (or (delete-dups resolved) (list default-directory))))
+
 ;;;###autoload
 (defun agent-shell-workflow-select (&optional category arg)
   "Pick a registered workflow via `agent-shell-workflow-read' and dispatch it.
@@ -153,10 +230,16 @@ With CATEGORY non-nil, only workflows in that category are offered.
 When ARG is non-nil (or invoked with `C-u'), prompt for dispatch target
 via ACR (choosing any open shell, a new shell in repo, or the queue)."
   (interactive (list nil current-prefix-arg))
-  (let ((id (agent-shell-workflow-spec-id (agent-shell-workflow-read category))))
-    (if arg
-        (agent-shell-workflow-dispatch id :target :ask)
-      (agent-shell-workflow-dispatch id))))
+  (let* ((spec (agent-shell-workflow-read category))
+         (id (agent-shell-workflow-spec-id spec)))
+    (if (agent-shell-workflow-spec-together spec)
+        (let ((repos (agent-shell-workflow-read-repositories
+                      (format "Repositories or @group for `%s' (empty for current): " id))))
+          (apply #'agent-shell-workflow-dispatch-group
+                 id repos (when arg (list :target :ask))))
+      (if arg
+          (agent-shell-workflow-dispatch id :target :ask)
+        (agent-shell-workflow-dispatch id)))))
 
 ;;;###autoload
 (defun agent-shell-workflow-select-group (&optional group category)
@@ -167,32 +250,9 @@ Then prompt for a workflow via `annotated-completing-read' (optionally
 filtered by CATEGORY).
 Dispatches the selected workflow to each repository in the group."
   (interactive)
-  (unless agent-shell-workflow-repo-groups
-    (user-error "No repository groups configured in `agent-shell-workflow-repo-groups'"))
-  (let* ((chosen-group
-          (or group
-              (let* ((table (seq-map
-                             (lambda (entry)
-                               (let* ((grp-name (car entry))
-                                      (grp-repos (cdr entry))
-                                      (count (length grp-repos)))
-                                 (cons (symbol-name grp-name)
-                                       (cons (format "[%d %s: %s]"
-                                                     count
-                                                     (if (= count 1) "repo" "repos")
-                                                     (string-join
-                                                      (seq-map #'file-name-nondirectory
-                                                               (seq-take grp-repos 3))
-                                                      ", "))
-                                             grp-name))))
-                             agent-shell-workflow-repo-groups)))
-                (annotated-completing-read
-                 table
-                 :prompt "Select repository group: "
-                 :category 'agent-shell-repo-group
-                 :require-match t
-                 :history 'agent-shell-workflow-repo-group-history))))
-         (group-sym (if (stringp chosen-group) (intern chosen-group) chosen-group))
+  (let* ((group-sym (or (if (stringp group) (intern group) group)
+                        (agent-shell-workflow-read-repo-group
+                         "Select repository group: ")))
          (selected-workflow
           (agent-shell-workflow-read
            category (format "Select workflow for group `%s': " group-sym))))
