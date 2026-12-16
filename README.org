@@ -83,12 +83,16 @@ A workflow can work across several repositories in two ways:
   session.  The first directory is the context directory (shell, debounce);
   every directory is in =:repos= for pre-ops and in the ={{repos}}= template
   variable, one per line.  Without =:repos=, =:repos= is the single context
-  directory.  The =group-exec-all= library workflow uses this.
+  directory.  Workflows defined with =:together t= (=group-fix-ci=,
+  =group-create-commit=, =group-create-commit-series=, =group-git-status=, and
+  =group-exec-all=) run together automatically when dispatched via
+  ~agent-shell-workflow-dispatch-group~, ~agent-shell-workflow-select-group~,
+  ~agent-shell-workflow-select~, or ~magit-dash-dispatch-workflow~.
 - *Iterate:* =agent-shell-workflow-dispatch-group= dispatches once per
   repository of a group (a symbol in ~agent-shell-workflow-repo-groups~ or a
-  list of directories), each with its own context directory.  =group-exec= and
-  =group-git-status= use this.  Pass =:together t= to dispatch-group to
-  dispatch once with all of the group's repositories instead.
+  list of directories), each with its own context directory, unless the spec
+  sets =:together t= or =:together t= is passed explicitly.  =group-exec= uses
+  iterate mode.
 
 * Workspace resources and exact worktrees
 

@@ -41,6 +41,9 @@
 (declare-function magit-dash--repo-at-point "magit-dash" ())
 (declare-function magit-dash-repo-name "magit-dash" (repo))
 (declare-function annotated-completing-read "annotated-completing-read")
+(declare-function agent-shell-workflow-read-repo-group "agent-shell-workflow-menu" (&optional prompt))
+(declare-function agent-shell-workflow-library--resolve-group-repos "agent-shell-workflow-utils" (ctx))
+(autoload 'agent-shell-workflow-read-repo-group "agent-shell-workflow-menu" nil t)
 
 ;; GitHub time parsing and repository resolution
 (defun agent-shell-workflow-library--iso-to-seconds (iso-str)
@@ -699,18 +702,10 @@ turns are spent on them; if all repositories are healthy, skips the
 entire workflow via `agent-shell-workflow-skip'.  When CALLBACK is
 non-nil, fetches all repositories in parallel asynchronously."
   (let* ((args (plist-get ctx :args))
-         (group (plist-get args :group))
          (target-branch (let ((b (plist-get args :branch)))
                           (when (and (stringp b) (not (string-empty-p b))) b)))
          (date (plist-get args :date))
-         (repos (cond
-                 ((and group (not (equal group "")))
-                  (agent-shell-workflow-resolve-repo-group
-                   (if (stringp group) (intern group) group)))
-                 ((plist-get ctx :repos)
-                  (plist-get ctx :repos))
-                 (t
-                  (list (or (plist-get ctx :context-dir) default-directory)))))
+         (repos (agent-shell-workflow-library--resolve-group-repos ctx))
          (metas (seq-map (lambda (dir)
                            (agent-shell-workflow-library--group-ci-repo-meta
                             dir target-branch))
@@ -832,7 +827,8 @@ Do NOT read entire log files into context and do NOT re-run `gh run list` or `gh
   :submit t
   :target :session-reuse
   :buffer-display :background
-  :clear t)
+  :clear t
+  :together t)
 
 ;;;###autoload
 (defun agent-shell-workflow-fix-ci-group (&optional group branch)
@@ -840,35 +836,9 @@ Do NOT read entire log files into context and do NOT re-run `gh run list` or `gh
 When GROUP is nil, prompt from `agent-shell-workflow-repo-groups'.
 Optional BRANCH overrides per-repository branch detection."
   (interactive)
-  (unless (or group agent-shell-workflow-repo-groups)
-    (user-error "No repository groups configured in `agent-shell-workflow-repo-groups'"))
-  (let* ((chosen-group
-          (or group
-              (let* ((table (seq-map
-                             (lambda (entry)
-                               (let* ((grp-name (car entry))
-                                      (grp-repos (cdr entry))
-                                      (count (length grp-repos)))
-                                 (cons (symbol-name grp-name)
-                                       (cons (format "[%d %s: %s]"
-                                                     count
-                                                     (if (= count 1) "repo" "repos")
-                                                     (string-join
-                                                      (seq-map #'file-name-nondirectory
-                                                               (seq-take grp-repos 3))
-                                                      ", "))
-                                             grp-name))))
-                             agent-shell-workflow-repo-groups)))
-                (if (fboundp 'annotated-completing-read)
-                    (annotated-completing-read
-                     table
-                     :prompt "Select repository group for fix-ci: "
-                     :category 'agent-shell-repo-group
-                     :require-match t
-                     :history 'agent-shell-workflow-repo-group-history)
-                  (intern (completing-read "Select repository group for fix-ci: "
-                                           (mapcar #'car table) nil t))))))
-         (group-sym (if (stringp chosen-group) (intern chosen-group) chosen-group))
+  (let* ((group-sym (or (if (stringp group) (intern group) group)
+                        (agent-shell-workflow-read-repo-group
+                         "Select repository group for fix-ci: ")))
          (args (when (and (stringp branch) (not (string-empty-p branch)))
                  (list :branch branch))))
     (agent-shell-workflow-dispatch-group

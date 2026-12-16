@@ -527,7 +527,7 @@ match-data `replace-regexp-in-string' relies on for subsequent matches."
 
 (ert-deftest agent-shell-workflow/library-registers-built-ins ()
   "The example prompt library registers all four built-in workflows."
-  (dolist (id '(create-commit create-commit-series fix-ci pr-review-patch expand-coverage refactor-module executor-pipeline-run executor-pipeline-verify))
+  (dolist (id '(create-commit create-commit-series fix-ci group-fix-ci group-create-commit group-create-commit-series pr-review-patch expand-coverage refactor-module executor-pipeline-run executor-pipeline-verify))
     (should (agent-shell-workflow-get id))))
 
 (ert-deftest agent-shell-workflow/library-diff-summary-short-diff ()
@@ -3912,6 +3912,137 @@ and prompt is enqueued for target shell."
           (should (= (plist-get result-ctx :ci-group-healthy-count) 1))
           (should (file-exists-p (plist-get (car (plist-get result-ctx :ci-group-artifacts)) :log-file))))
       (delete-directory tmp t))))
+
+(ert-deftest agent-shell-workflow/dispatch-group-honors-spec-together ()
+  "Specs with `:together t' default `dispatch-group' to a single `:repos' call."
+  (should (agent-shell-workflow-spec-together (agent-shell-workflow-get 'group-fix-ci)))
+  (should (agent-shell-workflow-spec-together (agent-shell-workflow-get 'group-create-commit)))
+  (should (agent-shell-workflow-spec-together (agent-shell-workflow-get 'group-create-commit-series)))
+  (asw-test/isolate
+   (agent-shell-workflow-define test-together-spec
+     :template "{{repos}}"
+     :together t
+     :variants ((sub :id test-together-spec-sub)))
+   (let (calls)
+     (cl-letf (((symbol-function 'agent-shell-workflow-dispatch)
+                (lambda (_id &rest keys) (push keys calls) 'ok)))
+       (agent-shell-workflow-dispatch-group 'test-together-spec-sub '("/tmp/a" "/tmp/b"))
+       (should (= 1 (length calls)))
+       (should (equal (plist-get (car calls) :repos) '("/tmp/a" "/tmp/b")))
+       (setq calls nil)
+       (agent-shell-workflow-dispatch-group 'test-together-spec '("/tmp/a" "/tmp/b") :together nil)
+       (should (= 2 (length calls)))))))
+
+(ert-deftest agent-shell-workflow/group-create-commit-skips-clean-repos ()
+  "group-create-commit formats dirty repos and skips clean ones."
+  (let* ((tmp (make-temp-file "asw-group-commit-" t))
+         (repo-a (file-name-as-directory (expand-file-name "repo-a" tmp)))
+         (repo-b (file-name-as-directory (expand-file-name "repo-b" tmp)))
+         (agent-shell-workflow-repo-groups `((demo . (,repo-a ,repo-b)))))
+    (make-directory repo-a t)
+    (make-directory repo-b t)
+    (unwind-protect
+        (cl-letf (((symbol-function 'agent-shell-workflow-library--git-output)
+                   (lambda (&rest args)
+                     (if (equal (file-truename default-directory) (file-truename repo-a))
+                         (cond
+                          ((member "status" args) " M a.el")
+                          ((member "diff" args) "+change in a")
+                          ((member "--oneline" args) "abc1234 feat: initial")
+                          ((member "--abbrev-ref" args) "main")
+                          (t ""))
+                       ""))))
+          (let* ((spec (agent-shell-workflow-get 'group-create-commit))
+                 (series (agent-shell-workflow-get 'group-create-commit-series))
+                 (ctx (agent-shell-workflow-library--group-create-commit-pre-op
+                       '(:args (:group demo))))
+                 (rendered-one (agent-shell-workflow-render
+                                (agent-shell-workflow-spec-template spec) ctx))
+                 (rendered-series (agent-shell-workflow-render
+                                   (agent-shell-workflow-spec-template series) ctx)))
+            (should (= (plist-get ctx :commit-group-dirty-count) 1))
+            (should (= (plist-get ctx :commit-group-clean-count) 1))
+            (should (string-match-p "repo-a" rendered-one))
+            (should (string-match-p "\\+change in a" rendered-one))
+            (should (string-match-p "repo-b" (plist-get ctx :commit-group-clean)))
+            (should (string-match-p "Create one git commit in each dirty repository" rendered-one))
+            (should (string-match-p "logical series of commits" rendered-series))))
+      (delete-directory tmp t))))
+
+(ert-deftest agent-shell-workflow/group-create-commit-skips-when-all-clean ()
+  "group-create-commit signals `agent-shell-workflow-skip' when all repos are clean."
+  (let* ((tmp (make-temp-file "asw-group-commit-ok-" t))
+         (repo-a (file-name-as-directory (expand-file-name "repo-a" tmp))))
+    (make-directory repo-a t)
+    (unwind-protect
+        (cl-letf (((symbol-function 'agent-shell-workflow-library--git-output)
+                   (lambda (&rest _) "")))
+          (should-error
+           (agent-shell-workflow-library--group-create-commit-pre-op
+            (list :repos (list repo-a)))
+           :type 'agent-shell-workflow-skip))
+      (delete-directory tmp t))))
+
+(ert-deftest agent-shell-workflow/group-create-commit-async-two-waves ()
+  "group-create-commit async path runs status/diff first, then log/branch only for dirty repos."
+  (let* ((tmp (make-temp-file "asw-group-commit-async-" t))
+         (repo-a (file-name-as-directory (expand-file-name "repo-a" tmp)))
+         (repo-b (file-name-as-directory (expand-file-name "repo-b" tmp)))
+         (waves 0)
+         (wave2-keys nil)
+         (result-ctx nil))
+    (make-directory repo-a t)
+    (make-directory repo-b t)
+    (unwind-protect
+        (cl-letf (((symbol-function 'agent-shell-workflow--gather-async)
+                   (lambda (pairs cb &optional _dir)
+                     (setq waves (1+ waves))
+                     (when (= waves 2)
+                       (setq wave2-keys (mapcar #'car pairs)))
+                     (funcall
+                      cb
+                      (seq-map
+                       (lambda (p)
+                         (let* ((key (car p))
+                                (root (car key))
+                                (kind (cdr key)))
+                           (cons key
+                                 (cond
+                                  ((and (equal root repo-a) (eq kind :status)) " M a.el")
+                                  ((and (equal root repo-a) (eq kind :diff)) "+diff")
+                                  ((and (equal root repo-a) (eq kind :log)) "abc fix: one")
+                                  ((and (equal root repo-a) (eq kind :branch)) "feat/x")
+                                  (t "")))))
+                       pairs)))))
+          (agent-shell-workflow-library--group-create-commit-pre-op
+           (list :repos (list repo-a repo-b))
+           (lambda (ctx) (setq result-ctx ctx)))
+          (should (= waves 2))
+          (should (= (plist-get result-ctx :commit-group-dirty-count) 1))
+          (should (= (plist-get result-ctx :commit-group-clean-count) 1))
+          (should-not (seq-some (lambda (k) (equal (car k) repo-b)) wave2-keys))
+          (should (string-match-p "feat/x" (plist-get result-ctx :commit-group-report))))
+      (delete-directory tmp t))))
+
+(ert-deftest agent-shell-workflow/select-dispatches-together-workflow-across-repos ()
+  "Selecting a `:together t' workflow from `agent-shell-workflow-select' reads repos."
+  (let ((spec (agent-shell-workflow-get 'group-create-commit-series)))
+    (asw-test/isolate
+     (let ((agent-shell-workflow-repo-groups '((elisp . ("/tmp/r1" "/tmp/r2"))))
+           dispatched)
+       (cl-letf (((symbol-function 'agent-shell-workflow-read) (lambda (&rest _) spec))
+                 ((symbol-function 'completing-read-multiple)
+                  (lambda (&rest _) '("@elisp" "/tmp/r3")))
+                 ((symbol-function 'agent-shell-workflow-dispatch-group)
+                  (lambda (id repos &rest keys)
+                    (setq dispatched (list id repos keys)))))
+         (agent-shell-workflow-select)
+         (should (equal dispatched
+                        (list 'group-create-commit-series
+                              (list (expand-file-name "/tmp/r1")
+                                    (expand-file-name "/tmp/r2")
+                                    (expand-file-name "/tmp/r3"))
+                              nil))))))))
 
 (provide 'test-agent-shell-workflow)
 

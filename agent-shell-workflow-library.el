@@ -38,6 +38,8 @@
   (require 'agent-shell-workflow))
 
 (declare-function agent-shell-workflow-resolve-repo-group "agent-shell-workflow")
+(declare-function agent-shell-workflow-library--resolve-group-repos "agent-shell-workflow-utils" (ctx))
+(declare-function agent-shell-workflow-library--git-dirty-p "agent-shell-workflow-utils" (status diff))
 (declare-function org-back-to-heading "org")
 (declare-function org-get-heading "org")
 (declare-function org-get-todo-state "org")
@@ -182,8 +184,7 @@ With CALLBACK, gather asynchronously and pass it the updated context.
 Otherwise, return the updated context."
   (let* ((finish
           (lambda (status diff log)
-            (when (and (or (null status) (string-empty-p (string-trim status)) (equal status "(clean)"))
-                       (or (null diff) (string-empty-p (string-trim diff)) (equal diff "(no diff)")))
+            (unless (agent-shell-workflow-library--git-dirty-p status diff)
               (user-error "No diff to commit: working tree is clean"))
             (let ((updated-ctx (copy-sequence ctx)))
               (setq updated-ctx (plist-put updated-ctx :git-status (if (string-empty-p status) "(clean)" status)))
@@ -239,6 +240,185 @@ Otherwise, return the updated context."
               :template-replace
               (("Create one git commit containing all uncommitted changes:"
                 . "Create a logical series of commits (or a single commit if changes are cohesive; inspect the changes and decide if a series or single commit is appropriate) containing all uncommitted changes:")))))
+
+(defun agent-shell-workflow-library--format-group-commit-report (entries)
+  "Format dirty repository ENTRIES into a combined Markdown report."
+  (string-join
+   (seq-map
+    (lambda (entry)
+      (format (concat "### %s (`%s`) [%s]\n\n"
+                      "#### Working Tree Status:\n%s\n\n"
+                      "#### Current Diff:\n%s\n\n"
+                      "#### Recent Commits:\n%s")
+              (plist-get entry :name)
+              (plist-get entry :root)
+              (plist-get entry :branch)
+              (if (string-empty-p (plist-get entry :status))
+                  "(clean)"
+                (plist-get entry :status))
+              (if (string-empty-p (plist-get entry :diff))
+                  "(no diff)"
+                (plist-get entry :diff))
+              (if (string-empty-p (plist-get entry :log))
+                  "(no history)"
+                (plist-get entry :log))))
+    entries)
+   "\n\n"))
+
+(defun agent-shell-workflow-library--group-commit-finalize
+    (ctx dirty-entries clean-entries)
+  "Populate CTX from DIRTY-ENTRIES and CLEAN-ENTRIES.
+Signals `agent-shell-workflow-skip' when every repository is clean."
+  (when (null dirty-entries)
+    (agent-shell-workflow-skip
+     (format "All %d %s clean"
+             (length clean-entries)
+             (if (= (length clean-entries) 1) "repository is" "repositories are"))))
+  (let* ((report (agent-shell-workflow-library--format-group-commit-report
+                  dirty-entries))
+         (clean-text
+          (if clean-entries
+              (string-join
+               (seq-map (lambda (m)
+                          (format "- %s (`%s`)"
+                                  (plist-get m :name)
+                                  (plist-get m :root)))
+                        clean-entries)
+               "\n")
+            "(none)"))
+         (updated (copy-sequence ctx)))
+    (setq updated (plist-put updated :commit-group-report report))
+    (setq updated (plist-put updated :commit-group-clean clean-text))
+    (setq updated (plist-put updated :commit-group-dirty-count
+                             (length dirty-entries)))
+    (setq updated (plist-put updated :commit-group-clean-count
+                             (length clean-entries)))
+    updated))
+
+(defun agent-shell-workflow-library--group-create-commit-pre-op
+    (ctx &optional callback)
+  "Gather Git status, diff, and recent log across a repo group into CTX.
+Resolves repositories from `:group' in `:args', else `:repos' in CTX,
+else `:context-dir'.  Clean repositories are skipped; if all are clean,
+signals `agent-shell-workflow-skip'.  When CALLBACK is non-nil, gathers
+all repositories in parallel asynchronously."
+  (let* ((repos (agent-shell-workflow-library--resolve-group-repos ctx))
+         (roots (seq-map (lambda (dir)
+                           (file-name-as-directory (expand-file-name dir)))
+                         repos)))
+    (if callback
+        (let ((wave1-pairs
+               (seq-mapcat
+                (lambda (root)
+                  (list (list (cons root :status) "git" "-C" root "status" "--short")
+                        (list (cons root :diff) "git" "-C" root "diff" "HEAD")))
+                roots)))
+          (agent-shell-workflow--gather-async
+           wave1-pairs
+           (lambda (wave1)
+             (let (dirty-partials clean-entries wave2-pairs)
+               (dolist (root roots)
+                 (let* ((name (file-name-nondirectory (directory-file-name root)))
+                        (status (or (cdr (assoc (cons root :status) wave1)) ""))
+                        (diff (or (cdr (assoc (cons root :diff) wave1)) "")))
+                   (if (agent-shell-workflow-library--git-dirty-p status diff)
+                       (progn
+                         (push (list :root root :name name :status status :diff diff)
+                               dirty-partials)
+                         (push (list (cons root :log)
+                                     "git" "-C" root "log" "--oneline" "-n" "5")
+                               wave2-pairs)
+                         (push (list (cons root :branch)
+                                     "git" "-C" root "rev-parse" "--abbrev-ref" "HEAD")
+                               wave2-pairs))
+                     (push (list :root root :name name) clean-entries))))
+               (setq dirty-partials (nreverse dirty-partials)
+                     clean-entries (nreverse clean-entries))
+               (if (null dirty-partials)
+                   (condition-case skip
+                       (agent-shell-workflow-library--group-commit-finalize
+                        ctx nil clean-entries)
+                     (agent-shell-workflow-skip
+                      (message "Workflow skipped: %s" (cadr skip))))
+                 (agent-shell-workflow--gather-async
+                  (nreverse wave2-pairs)
+                  (lambda (wave2)
+                    (let ((dirty-entries
+                           (seq-map
+                            (lambda (entry)
+                              (let* ((root (plist-get entry :root))
+                                     (log (or (cdr (assoc (cons root :log) wave2)) ""))
+                                     (raw-branch (or (cdr (assoc (cons root :branch) wave2)) ""))
+                                     (branch (if (string-empty-p raw-branch)
+                                                 "unknown"
+                                               raw-branch)))
+                                (thread-first (copy-sequence entry)
+                                  (plist-put :log log)
+                                  (plist-put :branch branch))))
+                            dirty-partials)))
+                      (funcall callback
+                               (agent-shell-workflow-library--group-commit-finalize
+                                ctx dirty-entries clean-entries))))))))))
+      (let (dirty-entries clean-entries)
+        (dolist (root roots)
+          (let* ((default-directory root)
+                 (name (file-name-nondirectory (directory-file-name root)))
+                 (status (agent-shell-workflow-library--git-output "status" "--short"))
+                 (diff (agent-shell-workflow-library--git-output "diff" "HEAD")))
+            (if (agent-shell-workflow-library--git-dirty-p status diff)
+                (let* ((log (agent-shell-workflow-library--git-output
+                             "log" "--oneline" "-n" "5"))
+                       (raw-branch (or (ignore-errors
+                                         (agent-shell-workflow-library--git-output
+                                          "rev-parse" "--abbrev-ref" "HEAD"))
+                                       ""))
+                       (branch (if (string-empty-p raw-branch) "unknown" raw-branch)))
+                  (push (list :root root :name name :branch branch
+                              :status status :diff diff :log log)
+                        dirty-entries))
+              (push (list :root root :name name) clean-entries))))
+        (agent-shell-workflow-library--group-commit-finalize
+         ctx (nreverse dirty-entries) (nreverse clean-entries))))))
+
+(agent-shell-workflow-define group-create-commit
+  :doc "Commit uncommitted changes across a repository group (one commit per repo)"
+  :category "Git"
+  :args ((group :prompt "Repository group (optional): " :type symbol :optional t)
+         (instructions :prompt "Additional instructions (optional): " :optional t))
+  :pre-op #'agent-shell-workflow-library--group-create-commit-pre-op
+  :together t
+  :template "Create one git commit in each dirty repository below ({{commit-group-dirty-count}} dirty, {{commit-group-clean-count}} clean):
+
+## Dirty Repositories (Status, Diff, Recent Commits):
+{{commit-group-report}}
+
+## Clean Repositories (skipped):
+{{commit-group-clean}}
+
+{{args.instructions}}
+
+## Guidelines:
+- Treat the supplied Git status, diff, and history as authoritative; do not rerun
+  `git status`, `git diff`, or `git log` to check them.
+- The diff excludes untracked files; read their contents directly as needed.
+- Work in each dirty repository explicitly (for example `git -C <path> ...`); leave
+  clean repositories untouched.
+- Stage all changes per dirty repository, including untracked and already staged
+  changes, and commit.
+- Use conventional commit style matching each repository's history:
+  `type(scope): imperative subject` (scope optional).
+- Include a short body when the motivation is not self-explanatory.
+- Include a `Co-authored-by:` trailer identifying the AI assistant."
+  :submit t
+  :target :session-reuse
+  :buffer-display :background
+  :clear t
+  :variants ((series
+              :id group-create-commit-series
+              :doc "Organize uncommitted changes across a repository group into commit series"
+              :template-replace
+              (("Create one git commit in each dirty repository below"
+                . "Create a logical series of commits (or a single commit if a repository's changes are cohesive; inspect each repository's changes and decide) in each dirty repository below")))))
 
 ;; Org task implementation
 
@@ -393,11 +573,7 @@ prefix argument to enter additional instructions."
 Use the :group argument in CTX's :args when provided; otherwise use :repos
 from CTX.  In per-repository dispatch, :repos contains only that repository.
 Pass the updated context to CALLBACK when non-nil; otherwise return it."
-  (let* ((group (plist-get (plist-get ctx :args) :group))
-         (repos (if group
-                    (agent-shell-workflow-resolve-repo-group
-                     (if (stringp group) (intern group) group))
-                  (plist-get ctx :repos)))
+  (let* ((repos (agent-shell-workflow-library--resolve-group-repos ctx))
          (reports nil))
     (dolist (dir repos)
       (let* ((dname (file-name-nondirectory (directory-file-name dir)))
@@ -431,7 +607,8 @@ Pass the updated context to CALLBACK when non-nil; otherwise return it."
 
 Identify repositories with uncommitted changes, untracked files, or detached HEAD states."
   :submit t
-  :target :session-reuse)
+  :target :session-reuse
+  :together t)
 
 (agent-shell-workflow-define group-exec
   :doc "Run an instruction once per repository in a group (iterate mode)"
@@ -461,7 +638,8 @@ Instruction:
 The working directory is the first repository; read and change the others by
 path as the task requires, and keep the changes consistent across them."
   :submit t
-  :target :session-reuse)
+  :target :session-reuse
+  :together t)
 
 (provide 'agent-shell-workflow-library)
 ;;; agent-shell-workflow-library.el ends here
