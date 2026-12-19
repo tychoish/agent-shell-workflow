@@ -222,6 +222,44 @@ operation write locks with
 =agent-shell-workflow-operation-recover-write-lock= and the expected
 generation; live or foreign-host ownership is refused.
 
+* Multi-package release workflow
+
+=agent-shell-workflow-multi-package-run= coordinates commit creation, push,
+CI polling/repair, optional ELPAish rebuild, and =arch-elpa-upgrade-packages=
+across a set of repositories resolved by =magit-dash= tag, workflow group, or
+explicit directory list.
+
+1. *Inspect & confirm*: Partitions resolved repositories into dirty, clean
+   unpushed, and clean synced, then asks the user to confirm the commit mode
+   (=together= shared session default, =serial= per-repo =agent-shell-queue=,
+   or =gptel= structured proposals).
+2. *Commit & confirm push*: Runs the chosen commit strategy without pushing,
+   summarizes created commits, and prompts before pushing.
+3. *Wait for CI & fix-ci loop*: Pushes commits and polls GitHub Actions
+   non-blockingly on a timer.  When any repository fails CI, dispatches
+   =multi-package-fix-ci=, presents the resulting diffs/commits for user
+   review before pushing fixes, and repeats until all repositories are green.
+4. *Post-CI ELPAish / upgrade*: Prompts the user to rebuild ELPAish (locally
+   or via GitHub workflow and wait) then run =arch-elpa-upgrade-packages=,
+   or run =arch-elpa-upgrade-packages= directly.
+
+Example personal command wiring all ='emacs=-tagged =magit-dash= repositories:
+
+#+BEGIN_SRC elisp
+(defun personal-multi-package-workflow (&optional commit-mode)
+  "Run the multi-package release workflow across `emacs'-tagged repos."
+  (interactive
+   (list (when current-prefix-arg
+           (intern (completing-read
+                    "Commit mode: " '("together" "serial" "gptel")
+                    nil t nil nil "together")))))
+  (require 'magit-dash)
+  (require 'agent-shell-workflow-multi-package)
+  (agent-shell-workflow-multi-package-run
+   :tag 'emacs
+   :commit-mode (or commit-mode 'together)))
+#+END_SRC
+
 * License
 
 GPL-3.0-or-later

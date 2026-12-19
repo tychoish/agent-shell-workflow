@@ -53,6 +53,7 @@
 (require 'agent-shell-workflow-github)
 (require 'agent-shell-workflow-pipeline)
 (require 'agent-shell-workflow-workspace-actions)
+(require 'agent-shell-workflow-multi-package)
 
 (agent-shell-workflow-define denote-plan-next-task
   :doc "Execute the next ready task in a Denote plan"
