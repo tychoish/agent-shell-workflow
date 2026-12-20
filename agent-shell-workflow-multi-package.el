@@ -32,8 +32,8 @@
 ;;   `agent-shell-queue' per-repo sessions (`serial'), or `gptel' proposals.
 ;; - Confirming and pushing commits, polling GitHub Actions CI classically,
 ;;   running `group-fix-ci' with a user diff-review gate until CI is green.
-;; - Post-CI user choice to rebuild ELPAish (local or GitHub workflow + wait)
-;;   followed by `arch-elpa-upgrade-packages', or upgrade directly.
+;; - Optional per-run post-CI continuations; package release composition
+;;   is provided separately by `builder-elisp-release'.
 ;;
 ;; Load-time pure: starts no timers, processes, or prompts on `require'.
 
@@ -59,20 +59,12 @@
                   "agent-shell-workflow" (group))
 (declare-function agent-shell-queue-item-id "agent-shell-queue-core" (item))
 (declare-function hitl-ask "hitl" (&rest args))
-(declare-function hitl-plan-add-op "hitl-plan" (plan op targets))
-(declare-function hitl-plan-review "hitl-plan-ui" (plan &optional select))
-(declare-function hitl-plan-ui-refresh-plan "hitl-plan-ui" (plan))
 (declare-function gptel-request "gptel-request" (prompt &rest args))
 (declare-function magit-dash-repo-tags "magit-dash" (repo))
 (declare-function magit-dash-repo-path "magit-dash" (repo))
-(declare-function elpaish-ops-rebuild "elpaish-ops" (&key package stream behind-only))
-(declare-function elpaish-ops-workflow-run "elpaish-ops" (&optional workflow repo ref))
-(declare-function arch-elpa-upgrade-packages "arch-elpa-bootstrap" (&rest args))
+(declare-function builder-elisp-release-run "builder-elisp-release" (&rest args))
 
 (defvar magit-dash-repo-list)
-(defvar elpaish-github-repo-slug)
-(defvar arch-elpa--active-plan)
-(defvar arch-elpa-packages-list)
 (defvar agent-shell-queue-item-done-hook)
 
 (defgroup agent-shell-workflow-multi-package nil
@@ -631,7 +623,7 @@ Return JSON with `summary` and `commits` ([{message, files}])."
     (if (null to-push)
         (progn
           (message "Multi-package run %s: no unpushed commits; moving to post-CI options" run-id)
-          (agent-shell-workflow-multi-package--prompt-post-ci run-id))
+          (agent-shell-workflow-multi-package--continue run-id))
       (agent-shell-workflow-multi-package--set-state run 'awaiting-push-confirm)
       (let ((summary
              (mapconcat
@@ -652,7 +644,7 @@ Return JSON with `summary` and `commits` ([{message, files}])."
                          (length to-push)
                          (if still-dirty " (warning: some repos still have uncommitted changes)" "")
                          summary)
-         :options '("Push and watch CI" "Skip CI & go to ELPAish/Upgrade" "Cancel")
+         :options '("Push and watch CI" "Skip CI & continue" "Cancel")
          :default-value "Push and watch CI"
          :callback
          (lambda (choice)
@@ -660,8 +652,8 @@ Return JSON with `summary` and `commits` ([{message, files}])."
             ((equal choice "Push and watch CI")
              (agent-shell-workflow-multi-package--push-repos
               run-id (plist-get run :push-repos)))
-            ((equal choice "Skip CI & go to ELPAish/Upgrade")
-             (agent-shell-workflow-multi-package--prompt-post-ci run-id))
+            ((equal choice "Skip CI & continue")
+             (agent-shell-workflow-multi-package--continue run-id))
             (t
              (agent-shell-workflow-multi-package-cancel run-id)))))))))
 
@@ -808,7 +800,7 @@ Return JSON with `summary` and `commits` ([{message, files}])."
      (t
       (agent-shell-workflow-multi-package--cancel-timer run)
       (message "Multi-package run %s: all CI runs green!" run-id)
-      (agent-shell-workflow-multi-package--prompt-post-ci run-id)))))
+      (agent-shell-workflow-multi-package--continue run-id)))))
 
 (defun agent-shell-workflow-multi-package--dispatch-fix-ci (run-id)
   "Dispatch `multi-package-fix-ci' across failing repos in RUN-ID."
@@ -867,134 +859,32 @@ Return JSON with `summary` and `commits` ([{message, files}])."
         (t
          (agent-shell-workflow-multi-package-cancel run-id)))))))
 
-;;; Step 6: Post-CI ELPAish Rebuild + arch-elpa-upgrade-packages
+;;; Step 6: Generic Post-CI Continuation
 
-(defun agent-shell-workflow-multi-package--upgrade-targets (run)
-  "Return list of installed package symbols corresponding to RUN's repos."
-  (let* ((dirs (plist-get run :repos))
-         (candidates (seq-map #'agent-shell-workflow-multi-package--package-name dirs)))
-    (if (boundp 'arch-elpa-packages-list)
-        (seq-filter (lambda (p) (memq p arch-elpa-packages-list)) candidates)
-      candidates)))
-
-(defun agent-shell-workflow-multi-package--run-arch-upgrade (run-id &optional refresh)
-  "Run or append to the `arch-elpa-upgrade-packages' plan for RUN-ID.
-When REFRESH is non-nil, pass `:refresh t' to `arch-elpa-upgrade-packages'."
-  (let* ((run (agent-shell-workflow-multi-package--get-run run-id))
-         (pkgs (agent-shell-workflow-multi-package--upgrade-targets run)))
-    (agent-shell-workflow-multi-package--set-state run 'upgrading-packages)
-    (cond
-     ((and (boundp 'arch-elpa--active-plan)
-           arch-elpa--active-plan
-           (fboundp 'hitl-plan-add-op)
-           pkgs)
-      (hitl-plan-add-op
-       arch-elpa--active-plan 'upgrade
-       (seq-map (lambda (pkg) (list :pkg pkg :force nil)) pkgs))
-      (when (fboundp 'hitl-plan-ui-refresh-plan)
-        (hitl-plan-ui-refresh-plan arch-elpa--active-plan))
-      (when (fboundp 'hitl-plan-review)
-        (hitl-plan-review arch-elpa--active-plan nil))
-      (agent-shell-workflow-multi-package--set-state run 'completed)
-      (message "Multi-package run %s: appended %d package(s) to active arch-elpa plan"
-               run-id (length pkgs)))
-     ((fboundp 'arch-elpa-upgrade-packages)
-      (apply #'arch-elpa-upgrade-packages
-             (append pkgs (list :refresh (and refresh t) :async t)))
-      (agent-shell-workflow-multi-package--set-state run 'completed)
-      (message "Multi-package run %s: started arch-elpa-upgrade-packages plan" run-id))
-     (t
-      (agent-shell-workflow-multi-package--set-state
-       run 'blocked "arch-elpa-upgrade-packages is not available")
-      (message "Multi-package run %s: arch-elpa-upgrade-packages unavailable" run-id)))))
-
-(defun agent-shell-workflow-multi-package--wait-elpaish-ci (run-id repo-slug)
-  "Poll GitHub Actions for ELPAish REPO-SLUG until latest run completes.
-Advances RUN-ID to `arch-elpa-upgrade-packages' on success."
-  (let* ((run (agent-shell-workflow-multi-package--get-run run-id))
-         (interval (or (plist-get run :poll-interval)
-                       agent-shell-workflow-multi-package-poll-interval)))
-    (agent-shell-workflow-multi-package--cancel-timer run)
-    (agent-shell-workflow-multi-package--set-state run 'waiting-elpaish-ci)
-    (plist-put run :poll-timer
-               (run-with-timer
-                (min 10 interval) interval
-                (lambda ()
-                  (when (eq (plist-get run :state) 'waiting-elpaish-ci)
-                    (agent-shell-workflow-multi-package--fetch-runs-async
-                     repo-slug
-                     (lambda (runs)
-                       (when-let* ((latest (car runs)))
-                         (let ((st (map-elt latest 'status))
-                               (conc (map-elt latest 'conclusion)))
-                           (unless (or (member st agent-shell-workflow-multi-package--pending-statuses)
-                                       (null conc)
-                                       (string-empty-p (format "%s" conc)))
-                             (agent-shell-workflow-multi-package--cancel-timer run)
-                             (if (member conc agent-shell-workflow-multi-package--failing-conclusions)
-                                 (progn
-                                   (agent-shell-workflow-multi-package--set-state
-                                    run 'blocked
-                                    (format "ELPAish workflow failed (%s)" conc))
-                                   (message "Multi-package run %s: ELPAish workflow failed (%s)"
-                                            run-id conc))
-                               (agent-shell-workflow-multi-package--run-arch-upgrade
-                                run-id t)))))))))))))
-
-(defun agent-shell-workflow-multi-package--prompt-post-ci (run-id)
-  "Prompt user for post-CI ELPAish rebuild and upgrade choice in RUN-ID."
-  (let* ((run (agent-shell-workflow-multi-package--get-run run-id))
-         (pkgs (agent-shell-workflow-multi-package--upgrade-targets run)))
-    (agent-shell-workflow-multi-package--set-state run 'awaiting-post-ci-choice)
-    (agent-shell-workflow-multi-package--prompt-user
-     :id (format "mp-post-ci-%s" run-id)
-     :prompt (format "CI is green. Choose post-CI step for %s:"
-                     (if pkgs
-                         (mapconcat #'symbol-name pkgs ", ")
-                       "ELPA packages"))
-     :options '("Rebuild ELPAish locally & wait, then arch-elpa-upgrade-packages"
-                "Dispatch ELPAish GitHub workflow & wait, then arch-elpa-upgrade-packages"
-                "Run arch-elpa-upgrade-packages directly"
-                "Complete without upgrading")
-     :default-value "Rebuild ELPAish locally & wait, then arch-elpa-upgrade-packages"
-     :callback
-     (lambda (choice)
-       (cond
-        ((string-match-p "locally" choice)
-         (if (not (fboundp 'elpaish-ops-rebuild))
-             (progn
-               (agent-shell-workflow-multi-package--set-state
-                run 'blocked "elpaish-ops-rebuild is not available")
-               (message "Multi-package run %s: elpaish-ops-rebuild unavailable" run-id))
-           (agent-shell-workflow-multi-package--set-state run 'rebuilding-elpaish)
-           (let ((res (elpaish-ops-rebuild
-                       :behind-only t
-                       :stream (or (plist-get run :elpaish-stream) 'snapshot))))
-             (if (equal (plist-get res :status) "error")
-                 (progn
-                   (agent-shell-workflow-multi-package--set-state
-                    run 'blocked (format "ELPAish rebuild failed: %S" (plist-get res :errors)))
-                   (message "Multi-package run %s: ELPAish rebuild failed" run-id))
-               (agent-shell-workflow-multi-package--run-arch-upgrade run-id t)))))
-        ((string-match-p "GitHub workflow" choice)
-         (if (not (fboundp 'elpaish-ops-workflow-run))
-             (progn
-               (agent-shell-workflow-multi-package--set-state
-                run 'blocked "elpaish-ops-workflow-run is not available")
-               (message "Multi-package run %s: elpaish-ops-workflow-run unavailable" run-id))
-           (let* ((res (elpaish-ops-workflow-run))
-                  (slug (or (plist-get res :repo)
-                            (and (boundp 'elpaish-github-repo-slug) elpaish-github-repo-slug))))
-             (if (equal (plist-get res :status) "ok")
-                 (agent-shell-workflow-multi-package--wait-elpaish-ci run-id slug)
-               (agent-shell-workflow-multi-package--set-state
-                run 'blocked (format "ELPAish workflow dispatch failed: %S" res))
-               (message "Multi-package run %s: ELPAish dispatch failed" run-id)))))
-        ((string-match-p "directly" choice)
-         (agent-shell-workflow-multi-package--run-arch-upgrade run-id nil))
-        (t
-         (agent-shell-workflow-multi-package--set-state run 'completed)
-         (message "Multi-package run %s completed" run-id)))))))
+(defun agent-shell-workflow-multi-package--continue (run-id)
+  "Invoke RUN-ID's post-CI continuation once, or complete immediately.
+The continuation receives the mutable run plist and a one-shot DONE
+callback.  Call DONE with no arguments on success or an error string on
+failure.  Async callbacks must check `:post-ci-active' before side effects.
+Cancellation clears this flag and cancels the run's `:poll-timer'."
+  (let ((run (agent-shell-workflow-multi-package--get-run run-id)))
+    (unless (or (plist-get run :post-ci-started)
+                (memq (plist-get run :state) '(completed cancelled blocked)))
+      (plist-put run :post-ci-started t)
+      (plist-put run :post-ci-active t)
+      (agent-shell-workflow-multi-package--set-state run 'continuing)
+      (let ((done (lambda (&optional failure)
+                    (when (plist-get run :post-ci-active)
+                      (plist-put run :post-ci-active nil)
+                      (agent-shell-workflow-multi-package--cancel-timer run)
+                      (agent-shell-workflow-multi-package--set-state
+                       run (if failure 'blocked 'completed) failure)))))
+        (condition-case err
+            (if-let* ((continuation (plist-get run :post-ci)))
+                (funcall continuation run done)
+              (funcall done))
+          (quit (agent-shell-workflow-multi-package-cancel run-id))
+          (error (funcall done (error-message-string err))))))))
 
 ;;; Workflow Specs for Shared Commit and CI Repair
 
@@ -1066,35 +956,40 @@ Reads `:multi-package-run-id' from CTX."
 
 ;;; Public Entrypoints
 
+(defun agent-shell-workflow-multi-package--read-selection ()
+  "Read repository tag or group selection for an interactive run."
+  (let* ((tags (when (and (boundp 'magit-dash-repo-list)
+                          (fboundp 'magit-dash-repo-tags))
+                 (thread-last magit-dash-repo-list
+                   (seq-mapcat #'magit-dash-repo-tags)
+                   seq-uniq
+                   (seq-map #'symbol-name))))
+         (tag-str (when tags
+                    (completing-read "Repository tag (empty for group): "
+                                     tags nil t)))
+         (tag-sym (when (and tag-str (not (string-empty-p tag-str)))
+                    (intern tag-str)))
+         (grp (unless tag-sym
+                (let ((name (completing-read
+                             "Repository group: "
+                             (mapcar (lambda (e) (symbol-name (car e)))
+                                     agent-shell-workflow-repo-groups)
+                             nil t)))
+                  (unless (string-empty-p name) (intern name))))))
+    (list :tag tag-sym :group grp)))
+
 ;;;###autoload
-(cl-defun agent-shell-workflow-multi-package-run
-    (&key tag group repos commit-mode poll-interval max-ci-rounds elpaish-stream)
-  "Run the coordinated multi-package commit, CI, and upgrade workflow.
+(cl-defun agent-shell-workflow-multi-repo-run
+    (&key tag group repos commit-mode poll-interval max-ci-rounds post-ci)
+  "Run repository commit, push confirmation, and CI repair orchestration.
 Resolves target repositories from REPOS, TAG (e.g. `emacs' in
 `magit-dash'), or GROUP.  COMMIT-MODE selects `together' (default),
 `serial' (`agent-shell-queue'), or `gptel'.  POLL-INTERVAL and
 MAX-CI-ROUNDS govern the classical CI polling/repair loop.
-ELPAISH-STREAM selects the target ELPAish archive stream."
-  (interactive
-   (let* ((tags (when (and (boundp 'magit-dash-repo-list)
-                           (fboundp 'magit-dash-repo-tags))
-                  (thread-last magit-dash-repo-list
-                    (seq-mapcat #'magit-dash-repo-tags)
-                    seq-uniq
-                    (seq-map #'symbol-name))))
-          (tag-str (when tags
-                     (completing-read "Repository tag (empty for group): "
-                                      tags nil t)))
-          (tag-sym (when (and tag-str (not (string-empty-p tag-str)))
-                     (intern tag-str)))
-          (grp (unless tag-sym
-                 (let ((name (completing-read
-                              "Repository group: "
-                              (mapcar (lambda (e) (symbol-name (car e)))
-                                      agent-shell-workflow-repo-groups)
-                              nil t)))
-                   (unless (string-empty-p name) (intern name))))))
-     (list :tag tag-sym :group grp)))
+POST-CI is an optional function of (RUN DONE), called after CI succeeds
+or the user explicitly skips CI.  DONE accepts an optional error string.
+Without POST-CI the run completes without loading release integrations."
+  (interactive (agent-shell-workflow-multi-package--read-selection))
   (let* ((dirs (agent-shell-workflow-multi-package-resolve-repos
                 :tag tag :group group :repos repos))
          (mode (or commit-mode
@@ -1116,20 +1011,20 @@ ELPAISH-STREAM selects the target ELPAish archive stream."
                     :max-ci-rounds (or max-ci-rounds
                                        agent-shell-workflow-multi-package-max-ci-rounds)
                     :ci-round 0
-                    :elpaish-stream (or elpaish-stream 'snapshot))))
+                    :post-ci post-ci)))
     (setf (map-elt agent-shell-workflow-multi-package--runs run-id) run)
     (cond
      ((and (null dirty) (null unpushed))
       (agent-shell-workflow-multi-package--prompt-user
        :id (format "mp-clean-%s" run-id)
-       :prompt (format "All %d repositories are clean and pushed.\nProceed to ELPAish / arch-elpa-upgrade-packages?"
+       :prompt (format "All %d repositories are clean and pushed.\nContinue without running CI?"
                        (length dirs))
-       :options '("Proceed to ELPAish/Upgrade" "Cancel")
-       :default-value "Proceed to ELPAish/Upgrade"
+       :options '("Continue" "Cancel")
+       :default-value "Continue"
        :callback
        (lambda (choice)
-         (if (equal choice "Proceed to ELPAish/Upgrade")
-             (agent-shell-workflow-multi-package--prompt-post-ci run-id)
+         (if (equal choice "Continue")
+             (agent-shell-workflow-multi-package--continue run-id)
            (agent-shell-workflow-multi-package-cancel run-id)))))
      ((null dirty)
       (agent-shell-workflow-multi-package--on-commit-done run-id))
@@ -1157,6 +1052,20 @@ ELPAISH-STREAM selects the target ELPAish archive stream."
     run-id))
 
 ;;;###autoload
+(cl-defun agent-shell-workflow-multi-package-run
+    (&key tag group repos commit-mode poll-interval max-ci-rounds elpaish-stream)
+  "Run the optional builder ELPA release integration.
+TAG, GROUP, REPOS, COMMIT-MODE, POLL-INTERVAL, MAX-CI-ROUNDS and
+ELPAISH-STREAM retain their existing meaning.  For generic orchestration
+use `agent-shell-workflow-multi-repo-run' instead."
+  (interactive (agent-shell-workflow-multi-package--read-selection))
+  (require 'builder-elisp-release)
+  (builder-elisp-release-run
+   :tag tag :group group :repos repos :commit-mode commit-mode
+   :poll-interval poll-interval :max-ci-rounds max-ci-rounds
+   :elpaish-stream elpaish-stream))
+
+;;;###autoload
 (defun agent-shell-workflow-multi-package-cancel (&optional run-id)
   "Cancel active multi-package workflow RUN-ID (or latest active run)."
   (interactive)
@@ -1171,6 +1080,7 @@ ELPAISH-STREAM selects the target ELPAish archive stream."
          (run (and target-id (map-elt agent-shell-workflow-multi-package--runs target-id))))
     (unless run
       (user-error "No active multi-package workflow run to cancel"))
+    (plist-put run :post-ci-active nil)
     (agent-shell-workflow-multi-package--cancel-timer run)
     (agent-shell-workflow-multi-package--set-state run 'cancelled)
     (message "Cancelled multi-package workflow run %s" target-id)

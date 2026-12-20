@@ -223,12 +223,12 @@ operation write locks with
 =agent-shell-workflow-operation-recover-write-lock= and the expected
 generation; live or foreign-host ownership is refused.
 
-* Multi-package release workflow
+* Repository orchestration and optional ELPA releases
 
-=agent-shell-workflow-multi-package-run= coordinates commit creation, push,
-CI polling/repair, optional ELPAish rebuild, and =arch-elpa-upgrade-packages=
-across a set of repositories resolved by =magit-dash= tag, workflow group, or
-explicit directory list.
+=agent-shell-workflow-multi-repo-run= coordinates commit creation, push,
+and CI polling/repair across repositories resolved by =magit-dash= tag,
+workflow group, or explicit directory list. It completes without loading
+builder, ELPAish or arch.
 
 1. *Inspect & confirm*: Partitions resolved repositories into dirty, clean
    unpushed, and clean synced, then asks the user to confirm the commit mode
@@ -240,9 +240,21 @@ explicit directory list.
    non-blockingly on a timer.  When any repository fails CI, dispatches
    =multi-package-fix-ci=, presents the resulting diffs/commits for user
    review before pushing fixes, and repeats until all repositories are green.
-4. *Post-CI ELPAish / upgrade*: Prompts the user to rebuild ELPAish (locally
-   or via GitHub workflow and wait) then run =arch-elpa-upgrade-packages=,
-   or run =arch-elpa-upgrade-packages= directly.
+4. *Post-CI continuation*: An optional =:post-ci= function receives =(run done)=.
+   Call =done= without arguments for success, or with an error string to
+   block the run. It may complete asynchronously. Before any asynchronous
+   side effect, check =:post-ci-active= on the run. Cancellation clears
+   this flag and cancels =:poll-timer=; late completion calls are ignored.
+   A synchronous error blocks the run and quit cancels it. Async work must
+   catch errors and report them through =done=.
+
+The existing =agent-shell-workflow-multi-package-run= command is a
+compatibility wrapper that loads builder's optional =builder-elisp-release=
+integration. Install a builder version containing that module to use it.
+It retains =:elpaish-stream= and offers local rebuild, remote rebuild and
+wait, direct arch upgrade, or completion without upgrading. Missing release
+backends block the chosen step with a diagnostic. Completion means the
+arch plan was started or extended; installation runs under arch's control.
 
 Example personal command wiring all ='emacs=-tagged =magit-dash= repositories:
 

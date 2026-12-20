@@ -110,15 +110,13 @@ When DIRTY-FILE is non-nil, leave an uncommitted file in the working tree."
     (should-not (agent-shell-workflow-multi-package--parse-gptel-commits
                  "{\"summary\":\"empty\",\"commits\":[{\"message\":\"\",\"files\":[]}]}"))))
 
-(ert-deftest test-asw-mp-end-to-end-together-fix-ci-and-rebuild ()
-  "Walk through together commit, push, fix-ci review loop, ELPAish rebuild, and upgrade."
+(ert-deftest test-asw-mp-end-to-end-together-fix-ci ()
+  "Walk through commit, push and CI repair without a release integration."
   (let* ((dirty (test-asw-mp--init-temp-repo "alpha" "alpha.el"))
          (clean (test-asw-mp--init-temp-repo "beta"))
          (agent-shell-workflow-multi-package--runs (make-hash-table :test #'equal))
          (prompts nil)
          (dispatched nil)
-         (rebuilt nil)
-         (upgraded nil)
          (ci-verdict 'failed)
          (run-id nil))
     (unwind-protect
@@ -136,9 +134,7 @@ When DIRTY-FILE is non-nil, leave an uncommitted file in the working tree."
                         ((string-prefix-p "mp-push-" (plist-get args :id))
                          (funcall cb "Push and watch CI"))
                         ((string-prefix-p "mp-fix-review-" (plist-get args :id))
-                         (funcall cb "Approve, commit, and push fixes"))
-                        ((string-prefix-p "mp-post-ci-" (plist-get args :id))
-                         (funcall cb "Rebuild ELPAish locally & wait, then arch-elpa-upgrade-packages"))))))
+                         (funcall cb "Approve, commit, and push fixes"))))))
                   ((symbol-function 'agent-shell-workflow-dispatch)
                    (lambda (id &rest keys)
                      (push (cons id keys) dispatched)
@@ -173,17 +169,9 @@ When DIRTY-FILE is non-nil, leave an uncommitted file in the working tree."
                                     `(((headSha . ,sha) (status . "completed")
                                        (conclusion . "failure") (displayTitle . "ert")))
                                   `(((headSha . ,sha) (status . "completed")
-                                     (conclusion . "success") (displayTitle . "ert"))))))))
-                  ((symbol-function 'elpaish-ops-rebuild)
-                   (lambda (&rest args)
-                     (setq rebuilt args)
-                     (list :status "ok" :count 1)))
-                  ((symbol-function 'arch-elpa-upgrade-packages)
-                   (lambda (&rest args)
-                     (setq upgraded args))))
-          (let ((arch-elpa--active-plan nil)
-                (arch-elpa-packages-list nil))
-            (setq run-id (agent-shell-workflow-multi-package-run
+                                     (conclusion . "success") (displayTitle . "ert")))))))))
+          (progn
+            (setq run-id (agent-shell-workflow-multi-repo-run
                           :repos (list dirty clean)
                           :commit-mode 'together))
             ;; Trigger first CI poll (failure -> fix-ci -> review -> push)
@@ -195,9 +183,7 @@ When DIRTY-FILE is non-nil, leave an uncommitted file in the working tree."
               (should (= (plist-get run :ci-round) 1))
               (should (assoc 'multi-package-commit dispatched))
               (should (assoc 'multi-package-fix-ci dispatched))
-              (should (equal (plist-get rebuilt :behind-only) t))
-              (should (memq :refresh upgraded))
-              (should (= (length prompts) 4)))))
+              (should (= (length prompts) 3)))))
       (delete-directory dirty t)
       (delete-directory clean t))))
 
@@ -218,17 +204,15 @@ When DIRTY-FILE is non-nil, leave an uncommitted file in the working tree."
                           ((string-prefix-p "mp-commit-" id)
                            (funcall cb "Commit via per-repo agent-shell-queue (serial)"))
                           ((string-prefix-p "mp-push-" id)
-                           (funcall cb "Skip CI & go to ELPAish/Upgrade"))
-                          ((string-prefix-p "mp-post-ci-" id)
                            (setq pushed-to-post-ci t)
-                           (funcall cb "Complete without upgrading"))))))
+                           (funcall cb "Skip CI & continue"))))))
                     ((symbol-function 'agent-shell-workflow-dispatch-group)
                      (lambda (_id dirs &rest _keys)
                        (let ((default-directory dirty))
                          (call-process "git" nil nil nil "add" "gamma.el")
                          (call-process "git" nil nil nil "commit" "-m" "feat: serial"))
                        (list (cons (car dirs) "q-item-99")))))
-            (let ((run-id (agent-shell-workflow-multi-package-run
+            (let ((run-id (agent-shell-workflow-multi-repo-run
                            :repos (list dirty)
                            :commit-mode 'serial)))
               (should (equal (map-elt agent-shell-workflow-multi-package--serial-watchers "q-item-99")
@@ -262,7 +246,7 @@ When DIRTY-FILE is non-nil, leave an uncommitted file in the working tree."
                                   nil)))
                       ((symbol-function 'cancel-timer)
                        (lambda (tm) (setq cancelled-timer tm))))
-              (let ((run-id (agent-shell-workflow-multi-package-run
+              (let ((run-id (agent-shell-workflow-multi-repo-run
                              :repos (list dirty)
                              :commit-mode 'gptel)))
                 (should gptel-called)
