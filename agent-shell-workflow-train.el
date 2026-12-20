@@ -168,6 +168,117 @@ and computes `:source-digest' for traceability."
     (user-error "Cannot register unvalidated template preview"))
   (agent-shell-workflow-train-register-template (plist-get preview-result :preview)))
 
+(cl-defun agent-shell-workflow-train-compile-denote-plan
+    (plan-id next-tasks &key version profile worktree limits)
+  "Compile Denote PLAN-ID and NEXT-TASKS into a validated template preview.
+VERSION defaults to 1.  PROFILE, WORKTREE, and LIMITS configure metadata
+and default bounds on the compiled plain-data template."
+  (unless (and (stringp plan-id) (not (string-empty-p plan-id)))
+    (user-error "Denote plan-id must be a non-empty string"))
+  (let* ((ready (seq-into (plist-get next-tasks :ready) 'list))
+         (titles (plist-get next-tasks :titles))
+         (sorted-rounds
+          (thread-last (seq-into (plist-get next-tasks :rounds) 'list)
+            (seq-filter (lambda (entry) (not (seq-empty-p (plist-get entry :ids)))))
+            (seq-sort (lambda (a b)
+                        (< (or (plist-get a :round) 0)
+                           (or (plist-get b :round) 0))))))
+         (prev-ids nil)
+         (seen (make-hash-table :test #'equal))
+         (tasks
+          (seq-mapcat
+           (lambda (round-entry)
+             (let ((round-num (plist-get round-entry :round))
+                   (ids (seq-into (plist-get round-entry :ids) 'list))
+                   (deps (copy-sequence prev-ids)))
+               (setq prev-ids ids)
+               (seq-map
+                (lambda (task-id)
+                  (when (map-elt seen task-id)
+                    (user-error "Denote plan %s contains duplicate task ID %s"
+                                plan-id task-id))
+                  (setf (map-elt seen task-id) t)
+                  (let ((title (or (and titles (map-elt titles task-id))
+                                   (plist-get
+                                    (seq-find (lambda (entry)
+                                                (equal (plist-get entry :id) task-id))
+                                              ready)
+                                    :title))))
+                    (list :id task-id
+                          :type 'implement
+                          :depends-on (copy-sequence deps)
+                          :round round-num
+                          :title title
+                          :objective
+                          (if (and (stringp title) (not (string-empty-p title)))
+                              (format "Execute bounded task %s (%s) from Denote plan %s. Read only the plan, this task, and cited files; update task state and LOGBOOK; stop."
+                                      task-id title plan-id)
+                            (format "Execute bounded task %s from Denote plan %s. Read only the plan, this task, and cited files; update task state and LOGBOOK; stop."
+                                    task-id plan-id)))))
+                ids)))
+           (or sorted-rounds
+               (when ready
+                 (list (list :round 1
+                             :ids (seq-map (lambda (entry) (plist-get entry :id))
+                                           ready))))))))
+    (unless tasks
+      (user-error "Denote plan %s has no tasks to compile" plan-id))
+    (thread-first
+      (agent-shell-workflow-train-template-preview
+       (list :id (intern (format "execute-plan-%s" plan-id))
+             :version (or version 1)
+             :description (format "Execute Denote plan %s by round." plan-id)
+             :tasks tasks
+             :permitted-effects '(dispatch observe request-review publish-artifact)
+             :declared-branches '(approve revise retry cancel)
+             :context-policy 'fresh
+             :source-note-id plan-id
+             :default-limits (or limits
+                                 '(:max-turns 4 :max-retries 2 :max-duration 3600))))
+      (copy-sequence)
+      (plist-put :inputs (list :plan-id plan-id
+                               :profile profile
+                               :worktree worktree))
+      (plist-put :profile profile)
+      (plist-put :worktree worktree))))
+
+(cl-defun agent-shell-workflow-train-instantiate-denote-plan
+    (plan-id next-tasks &key profile worktree limits authorization now state-dir)
+  "Compile PLAN-ID from NEXT-TASKS, register its template, and stage a train.
+PROFILE, WORKTREE, LIMITS, AUTHORIZATION, NOW, and STATE-DIR are forwarded
+to compilation and `agent-shell-workflow-train-create'."
+  (let* ((tpl-id (intern (format "execute-plan-%s" plan-id)))
+         (existing (agent-shell-workflow-train-get-template tpl-id))
+         (initial (agent-shell-workflow-train-compile-denote-plan
+                   plan-id next-tasks
+                   :version (if existing
+                                (plist-get existing :version)
+                              1)
+                   :profile profile
+                   :worktree worktree
+                   :limits limits))
+         (compiled
+          (if (and existing
+                   (not (equal (plist-get existing :source-digest)
+                               (plist-get initial :source-digest))))
+              (agent-shell-workflow-train-compile-denote-plan
+               plan-id next-tasks
+               :version (1+ (plist-get existing :version))
+               :profile profile
+               :worktree worktree
+               :limits limits)
+            initial))
+         (tpl (agent-shell-workflow-train-template-register-preview compiled)))
+    (agent-shell-workflow-train-create
+     (plist-get tpl :id)
+     :version (plist-get tpl :version)
+     :resource (or worktree plan-id)
+     :inputs (plist-get compiled :inputs)
+     :limits limits
+     :authorization authorization
+     :now now
+     :state-dir state-dir)))
+
 ;;; Frozen Train Instantiation
 
 (defun agent-shell-workflow-train--resolve-limits (template caller-limits interactive-p)
@@ -293,7 +404,18 @@ defaults to nil (deny-by-default: nothing runs unattended unless granted)."
                   :context-policy 'fresh
                   :prompt-arguments '((:name "revision" :description "Target Git SHA" :required t))
                   :prompt-template "Perform independent read-only review of commit {{revision}}."
-                  :default-limits '(:max-turns 2 :max-retries 1 :max-duration 1800))))
+                  :default-limits '(:max-turns 2 :max-retries 1 :max-duration 1800))
+            (list :id 'execute-plan :version 1
+                  :description "Execute an approved Denote plan one bounded task per session by round."
+                  :task-types '(implement verify)
+                  :tasks '((:id "execute-task" :type implement :depends-on nil))
+                  :permitted-effects '(dispatch observe request-review publish-artifact)
+                  :declared-branches '(approve revise retry cancel)
+                  :context-policy 'fresh
+                  :prompt-arguments '((:name "plan_id" :description "Denote plan ID" :required t)
+                                      (:name "task_id" :description "Task CUSTOM_ID" :required t))
+                  :prompt-template "Execute bounded task {{task_id}} from Denote plan {{plan_id}}. Read only the plan, this task, and cited files; update task state and LOGBOOK; stop."
+                  :default-limits '(:max-turns 4 :max-retries 2 :max-duration 3600))))
     (agent-shell-workflow-train-register-template spec)))
 
 (defun agent-shell-workflow-train--render-prompt (template args)

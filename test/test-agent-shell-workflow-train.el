@@ -95,10 +95,118 @@
    (should (agent-shell-workflow-train-get-template 'ci-repair 1))
    (should (agent-shell-workflow-train-get-template 'pr-review-cycle 1))
    (should (agent-shell-workflow-train-get-template 'mail-triage 1))
+   (let ((exec-tpl (agent-shell-workflow-train-get-template 'execute-plan 1)))
+     (should exec-tpl)
+     (should (equal (plist-get exec-tpl :description)
+                    "Execute an approved Denote plan one bounded task per session by round."))
+     (should (equal (plist-get exec-tpl :task-types) '(implement verify)))
+     (should (equal (plist-get exec-tpl :permitted-effects)
+                    '(dispatch observe request-review publish-artifact)))
+     (should (equal (plist-get exec-tpl :declared-branches)
+                    '(approve revise retry cancel)))
+     (should (eq (plist-get exec-tpl :context-policy) 'fresh))
+     (should (equal (plist-get exec-tpl :default-limits)
+                    '(:max-turns 4 :max-retries 2 :max-duration 3600)))
+     (should (equal (agent-shell-workflow-train--render-prompt
+                     (plist-get exec-tpl :prompt-template)
+                     '(:plan_id "20261219T120000" :task_id "task-1"))
+                    "Execute bounded task task-1 from Denote plan 20261219T120000. Read only the plan, this task, and cited files; update task state and LOGBOOK; stop.")))
    (should (equal (agent-shell-workflow-train--render-prompt
                    "Fix {{repository}} on {{branch}}"
                    '(:repository "tychoish/foo" :branch "main"))
                   "Fix tychoish/foo on main"))))
+
+(ert-deftest test-asw-train-compile-denote-plan-rounds-and-validation ()
+  (test-asw-train--with-clean-registry
+   (let ((titles (make-hash-table :test #'equal)))
+     (setf (map-elt titles "t1") "Add schema")
+     (setf (map-elt titles "t3") "Wire handler")
+     (let* ((next-tasks
+             (list :ready '((:id "t1" :title "Add schema" :status "TODO")
+                            (:id "t2" :title "Add validator" :status "TODO"))
+                   :rounds '((:round 3 :ids ("t4"))
+                             (:round 1 :ids ("t1" "t2"))
+                             (:round 2 :ids ("t3")))
+                   :titles titles))
+            (res (agent-shell-workflow-train-compile-denote-plan
+                  "20261219T120000" next-tasks
+                  :profile 'elisp
+                  :worktree "/tmp/wt-plan"
+                  :limits '(:max-turns 6 :max-retries 3 :max-duration 1800)))
+            (preview (plist-get res :preview))
+            (tasks (plist-get preview :tasks))
+            (by-id (lambda (id)
+                     (seq-find (lambda (tk) (equal (plist-get tk :id) id)) tasks))))
+       (should (plist-get res :ok))
+       (should (equal (plist-get preview :source-note-id) "20261219T120000"))
+       (should (eq (plist-get preview :context-policy) 'fresh))
+       (should (equal (plist-get preview :default-limits)
+                      '(:max-turns 6 :max-retries 3 :max-duration 1800)))
+       (should (equal (plist-get res :inputs)
+                      '(:plan-id "20261219T120000" :profile elisp :worktree "/tmp/wt-plan")))
+       (should (eq (plist-get res :profile) 'elisp))
+       (should (equal (plist-get res :worktree) "/tmp/wt-plan"))
+       (should (= (length tasks) 4))
+       (should (equal (seq-map (lambda (tk) (plist-get tk :id)) tasks)
+                      '("t1" "t2" "t3" "t4")))
+       (should-not (plist-get (funcall by-id "t1") :depends-on))
+       (should-not (plist-get (funcall by-id "t2") :depends-on))
+       (should (equal (plist-get (funcall by-id "t3") :depends-on) '("t1" "t2")))
+       (should (equal (plist-get (funcall by-id "t4") :depends-on) '("t3")))
+       (should (eq (plist-get (funcall by-id "t2") :type) 'implement))
+       (should (string-match-p "20261219T120000" (plist-get (funcall by-id "t2") :objective)))
+       (should (string-match-p "Add validator" (plist-get (funcall by-id "t2") :objective)))))
+   ;; Reject empty plan-id, empty tasks, and duplicate IDs across rounds (cycle)
+   (should-error
+    (agent-shell-workflow-train-compile-denote-plan "" '(:rounds ((:round 1 :ids ("t1")))))
+    :type 'user-error)
+   (should-error
+    (agent-shell-workflow-train-compile-denote-plan "20261219T120000" '(:rounds nil :ready nil))
+    :type 'user-error)
+   (should-error
+    (agent-shell-workflow-train-compile-denote-plan
+     "20261219T120000"
+     '(:rounds ((:round 1 :ids ("t1")) (:round 2 :ids ("t1")))))
+    :type 'user-error)))
+
+(ert-deftest test-asw-train-instantiate-denote-plan ()
+  (test-asw-train--with-clean-registry
+   (let* ((next-tasks-v1
+           '(:ready ((:id "a1" :title "Step A" :status "TODO"))
+             :rounds ((:round 1 :ids ("a1")) (:round 2 :ids ("a2")))
+             :titles (("a1" . "Step A") ("a2" . "Step B"))))
+          (tr1 (agent-shell-workflow-train-instantiate-denote-plan
+                "20261219T130000" next-tasks-v1
+                :profile 'go
+                :worktree "/tmp/wt-exec"))
+          (def1 (plist-get tr1 :definition)))
+     (should (eq (plist-get tr1 :outcome) 'accepted))
+     (should (eq (plist-get tr1 :state) 'staged))
+     (should-not (plist-get tr1 :authorization))
+     (should (equal (plist-get tr1 :resource) "/tmp/wt-exec"))
+     (should (eq (plist-get def1 :template-id) 'execute-plan-20261219T130000))
+     (should (= (plist-get def1 :template-version) 1))
+     (should (equal (plist-get def1 :inputs)
+                    '(:plan-id "20261219T130000" :profile go :worktree "/tmp/wt-exec")))
+     (should (= (length (plist-get tr1 :tasks)) 2))
+     ;; Updated plan registers version 2 without mutating version 1
+     (let* ((next-tasks-v2
+             '(:ready ((:id "a1" :title "Step A" :status "TODO"))
+               :rounds ((:round 1 :ids ("a1")) (:round 2 :ids ("a2" "a3")))
+               :titles (("a1" . "Step A") ("a2" . "Step B") ("a3" . "Step C"))))
+            (tr2 (agent-shell-workflow-train-instantiate-denote-plan
+                  "20261219T130000" next-tasks-v2
+                  :profile 'go)))
+       (should (= (plist-get (plist-get tr2 :definition) :template-version) 2))
+       (should (equal (plist-get tr2 :resource) "20261219T130000"))
+       (should (= (length (plist-get (agent-shell-workflow-train-get-template
+                                      'execute-plan-20261219T130000 1)
+                                     :tasks))
+                  2))
+       (should (= (length (plist-get (agent-shell-workflow-train-get-template
+                                      'execute-plan-20261219T130000 2)
+                                     :tasks))
+                  3))))))
 
 (provide 'test-agent-shell-workflow-train)
 ;;; test-agent-shell-workflow-train.el ends here

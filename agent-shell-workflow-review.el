@@ -139,8 +139,8 @@ partial acceptance."
 
 ;;; Diff Review & Denote Explicit Handoff Adapters
 
-(defun agent-shell-workflow-review-from-diff-event (request-id event-kind head-sha
-                                                               &key comments provenance now)
+(cl-defun agent-shell-workflow-review-from-diff-event (request-id event-kind head-sha
+                                                                  &key comments provenance now)
   "Translate an explicit Diff Review submit/cancel event into a review response.
 EVENT-KIND must be `review-submitted-approve', `review-submitted-changes', or
 `review-cancelled'.  Opening, saving, or closing a buffer is ignored."
@@ -159,8 +159,117 @@ EVENT-KIND must be `review-submitted-approve', `review-submitted-changes', or
        :comments comments
        :now now))))
 
-(defun agent-shell-workflow-review-from-denote-event (request-id event-kind content-digest
-                                                                 &key comments provenance now)
+(defun agent-shell-workflow-review-read-diff-review-file (review-file &optional repo-root)
+  "Read diff-review/1 JSON from REVIEW-FILE without loading `diff-review'.
+When REPO-ROOT (or the JSON `root') is a Git repository, attach optional
+`:hunk' diff context extracted with `git diff -U5' for each unresolved
+comment; otherwise `:hunk' is nil."
+  (unless (and (stringp review-file) (file-readable-p review-file))
+    (user-error "Diff review file not readable: %S" review-file))
+  (let* ((data (with-temp-buffer
+                 (insert-file-contents review-file)
+                 (json-parse-buffer :object-type 'hash-table
+                                    :array-type 'array
+                                    :null-object nil
+                                    :false-object :false)))
+         (fmt (map-elt data "format")))
+    (when (and fmt (not (equal fmt "diff-review/1")))
+      (user-error "Unsupported diff review format %S (expected diff-review/1)" fmt))
+    (let* ((root (map-elt data "root"))
+           (base (map-elt data "base"))
+           (head (map-elt data "head"))
+           (raw-verdict (map-elt data "verdict"))
+           (verdict (when (hash-table-p raw-verdict)
+                      (list :state (map-elt raw-verdict "state")
+                            :head (map-elt raw-verdict "head")
+                            :by (map-elt raw-verdict "by")
+                            :at (map-elt raw-verdict "at"))))
+           (git-dir (or repo-root root))
+           (git-repo-p
+            (and (stringp git-dir)
+                 (file-directory-p git-dir)
+                 (zerop (call-process "git" nil nil nil "-C" git-dir
+                                      "rev-parse" "--is-inside-work-tree"))))
+           (findings
+            (thread-last (seq-into (or (map-elt data "comments") []) 'list)
+              (seq-filter (lambda (comment)
+                            (not (eq (map-elt comment "resolved") t))))
+              (seq-map
+               (lambda (comment)
+                 (let* ((path (map-elt comment "path"))
+                        (lines (when-let* ((raw-lines (map-elt comment "lines")))
+                                 (seq-into raw-lines 'list)))
+                        (body (map-elt comment "body"))
+                        (hunk
+                         (when (and git-repo-p
+                                    (stringp path)
+                                    (not (string-empty-p path)))
+                           (with-temp-buffer
+                             (let* ((range-args
+                                     (cond
+                                      ((and (stringp base)
+                                            (not (string-empty-p base))
+                                            (stringp head)
+                                            (not (string-empty-p head)))
+                                       (list (format "%s...%s" base head)))
+                                      ((and (stringp base)
+                                            (not (string-empty-p base)))
+                                       (list base))
+                                      (t (list "HEAD"))))
+                                    (status (apply #'call-process "git" nil t nil
+                                                   "-C" git-dir "diff" "-U5"
+                                                   (append range-args (list "--" path)))))
+                               (when (zerop status)
+                                 (let ((out (string-trim-right (buffer-string))))
+                                   (unless (string-empty-p out)
+                                     out))))))))
+                   (list :id (map-elt comment "id")
+                         :path path
+                         :lines lines
+                         :body body
+                         :author (map-elt comment "author")
+                         :at (map-elt comment "at")
+                         :digest (secure-hash 'sha256
+                                              (prin1-to-string (list path lines body)))
+                         :hunk hunk)))))))
+      (list :format (or fmt "diff-review/1")
+            :review-file (expand-file-name review-file)
+            :root root
+            :base base
+            :head head
+            :verdict verdict
+            :comments findings))))
+
+(cl-defun agent-shell-workflow-review-submit-diff-file
+    (review-file request-id &key repo-root now (provenance 'authenticated-human))
+  "Read REVIEW-FILE and submit its diff-review decision for REQUEST-ID.
+Optional REPO-ROOT enables Git diff hunk extraction, NOW overrides the
+submission timestamp, and PROVENANCE defaults to `authenticated-human'.
+Returns a plist with `:event-result' and `:findings'."
+  (let* ((parsed (agent-shell-workflow-review-read-diff-review-file
+                  review-file repo-root))
+         (verdict (plist-get parsed :verdict))
+         (state (plist-get verdict :state))
+         (findings (plist-get parsed :comments))
+         (event-result
+          (agent-shell-workflow-review-from-diff-event
+           request-id
+           (cond
+            ((or (equal state "changes") findings)
+             'review-submitted-changes)
+            ((equal state "approved")
+             'review-submitted-approve)
+            (t nil))
+           (or (plist-get verdict :head)
+               (plist-get parsed :head))
+           :comments findings
+           :provenance provenance
+           :now now)))
+    (list :event-result event-result
+          :findings findings)))
+
+(cl-defun agent-shell-workflow-review-from-denote-event (request-id event-kind content-digest
+                                                                    &key comments provenance now)
   "Translate an explicit Denote plan review event into a review response.
 Requires matching CONTENT-DIGEST; modified note invalidates prior review."
   (let ((action (pcase event-kind
