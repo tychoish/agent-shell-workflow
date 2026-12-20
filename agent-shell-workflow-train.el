@@ -209,6 +209,11 @@ and default bounds on the compiled plain-data template."
                           :depends-on (copy-sequence deps)
                           :round round-num
                           :title title
+                          :shell-spec (list :strategy 'new
+                                            :dir (or worktree default-directory)
+                                            :providers (when profile (list (format "%s" profile)))
+                                            :display :background
+                                            :context-policy 'fresh)
                           :objective
                           (if (and (stringp title) (not (string-empty-p title)))
                               (format "Execute bounded task %s (%s) from Denote plan %s. Read only the plan, this task, and cited files; update task state and LOGBOOK; stop."
