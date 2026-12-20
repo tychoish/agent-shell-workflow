@@ -520,8 +520,8 @@ and a function is called with BUFFER."
     (unless (eq buffer (window-buffer))
       (set-window-prev-buffers
        (selected-window)
-       (cons (list buffer (with-current-buffer buffer (point-min))
-                   (with-current-buffer buffer (point)))
+       (cons (with-current-buffer buffer
+               (list buffer (copy-marker (point-min)) (point-marker)))
              (seq-remove (lambda (entry) (eq (car entry) buffer))
                          (window-prev-buffers))))))
    ((eq display :background)
