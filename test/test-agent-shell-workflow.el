@@ -4071,8 +4071,7 @@ and prompt is enqueued for target shell."
             (buf-b (generate-new-buffer "asw-serial-b"))
             (items (make-hash-table :test #'equal))
             (counter 0)
-            (dispatched-bufs nil)
-            (agent-shell-workflow--serial-chains (make-hash-table :test #'equal)))
+            (dispatched-bufs nil))
        (unwind-protect
            (cl-letf (((symbol-function 'agent-shell-workflow--shell-buffers)
                       (lambda (dir &rest _)
@@ -4110,6 +4109,18 @@ and prompt is enqueued for target shell."
                                         (:branch "main")
                                         (_ ""))))))
                           pairs))))
+                     ((symbol-function 'agent-shell-queue-enqueue-with-spec)
+                      (lambda (&rest kargs)
+                        (setq counter (1+ counter))
+                        (let ((item (agent-shell-queue--make-item
+                                     (plist-get kargs :args) nil
+                                     (plist-get kargs :kind)))
+                              (buf (plist-get kargs :buffer)))
+                          (setf (agent-shell-queue-item-id item) (format "q%d" counter))
+                          (when (plist-get kargs :dependencies)
+                            (setf (agent-shell-queue-item-status item) 'blocked.dep))
+                          (puthash (agent-shell-queue-item-id item) (cons (buffer-name buf) item) items)
+                          item)))
                      ((symbol-function 'agent-shell-queue--enqueue-args)
                       (lambda (args kind buf)
                         (setq counter (1+ counter))
@@ -4136,14 +4147,12 @@ and prompt is enqueued for target shell."
                  (should (eq (plist-get parsed :workflow-id) 'group-create-commit-series))
                  (should-not (plist-member (plist-get parsed :ctx) :on-skip)))
                (should (equal dispatched-bufs (list (buffer-name buf-a))))
-               ;; Item 2 is blocked.dep waiting on Item 1.
-               (should (eq (agent-shell-queue-item-status (cdr (gethash "q2" items))) 'blocked.dep))
-               ;; Completing Item 1 unblocks Item 2 and dispatches buf-b.
-               (setf (agent-shell-queue-item-status (cdr (gethash "q1" items))) 'done)
-               (agent-shell-workflow--on-queue-item-done
-                (buffer-name buf-a) (cdr (gethash "q1" items)))
-               (should (eq (agent-shell-queue-item-status (cdr (gethash "q2" items))) 'active))
-               (should (equal (car dispatched-bufs) (buffer-name buf-b)))))
+               ;; Item 2 is blocked.dep with durable :dependencies on Item 1.
+               (let* ((item2 (cdr (gethash "q2" items)))
+                      (parsed2 (read (agent-shell-queue-item-args item2)))
+                      (deps (plist-get (plist-get parsed2 :ctx) :dependencies)))
+                 (should (eq (agent-shell-queue-item-status item2) 'blocked.dep))
+                 (should (equal deps '((:id "q1" :on :success)))))))
          (kill-buffer buf-a)
          (kill-buffer buf-b)))))))
 
@@ -4233,6 +4242,53 @@ and prompt is enqueued for target shell."
     (should (equal merged '(:a 1 :b 2)))
     (should (plist-member base :on-skip))
     (should (plist-member updates :on-skip))))
+
+(ert-deftest agent-shell-workflow/unified-asq-history-and-submit-nil ()
+  "Idle dispatch and :submit nil record ASQ items when real ASQ is loaded."
+  (skip-unless (fboundp 'agent-shell-queue-enqueue-with-spec))
+  (asw-test/isolate
+    (let* ((buf (generate-new-buffer "*asw-unified-buf*"))
+           (inserted nil))
+      (unwind-protect
+          (cl-letf (((symbol-function 'agent-shell-insert)
+                     (lambda (&rest args) (push args inserted))))
+            (agent-shell-workflow-define unified-wf
+              :template "Task: {{args.name}}"
+              :target :session-reuse)
+            ;; 1. Idle synchronous dispatch creates running ASQ item & inserts in same turn
+            (agent-shell-workflow-dispatch 'unified-wf
+                                           :args '(:name "sync")
+                                           :target buf
+                                           :submit t)
+            (let ((items (cdr (assoc (buffer-name buf)
+                                     (agent-shell-queue-store-items agent-shell-queue--store)))))
+              (should (= 1 (length items)))
+              (should (eq 'running (agent-shell-queue-item-status (car items))))
+              (should (equal "Task: sync" (plist-get (car inserted) :text))))
+            ;; 2. :submit nil inserts without submitting and marks item done with outcome 'inserted
+            (agent-shell-workflow-dispatch 'unified-wf
+                                           :args '(:name "draft")
+                                           :target buf
+                                           :submit nil
+                                           :no-debounce t)
+            (let ((items (cdr (assoc (buffer-name buf)
+                                     (agent-shell-queue-store-items agent-shell-queue--store)))))
+              (should (= 2 (length items)))
+              (let ((second (nth 1 items)))
+                (should (eq 'done (agent-shell-queue-item-status second)))
+                (should (eq 'inserted (agent-shell-queue-item-outcome second))))))
+        (kill-buffer buf)))))
+
+(ert-deftest agent-shell-workflow/target-candidates-flat-acr-options ()
+  "Flattened ACR target list includes foreground, background, and queue+dep."
+  (cl-letf (((symbol-function 'agent-shell-buffers) (lambda () nil))
+            ((symbol-function 'agent-shell-workflow--project-buffers) (lambda (_) nil)))
+    (let ((candidates (agent-shell-workflow--target-candidates "/mock/repo" t)))
+      (should (seq-some (lambda (c) (equal (cddr c) '(:session-new :display :foreground)))
+                        candidates))
+      (should (seq-some (lambda (c) (equal (cddr c) '(:session-new :display :background)))
+                        candidates))
+      (should (seq-some (lambda (c) (eq (cddr c) :queue)) candidates)))))
 
 (provide 'test-agent-shell-workflow)
 

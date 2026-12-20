@@ -229,7 +229,8 @@ Returns an expanded list of unique directory paths, defaulting to
   "Pick a registered workflow via `agent-shell-workflow-read' and dispatch it.
 With CATEGORY non-nil, only workflows in that category are offered.
 When ARG is non-nil (or invoked with `C-u'), prompt for dispatch target
-via ACR (choosing any open shell, a new shell in repo, or the queue)."
+via a single flat ACR menu (active shell, existing shells, fresh
+foreground/background shells, or queued dispatch)."
   (interactive (list nil current-prefix-arg))
   (let* ((spec (agent-shell-workflow-read category))
          (id (agent-shell-workflow-spec-id spec)))
