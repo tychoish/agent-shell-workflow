@@ -122,15 +122,17 @@ Directories are expanded to absolute paths upon registration and resolution."
   :type '(alist :key-type symbol :value-type (repeat directory))
   :group 'agent-shell-workflow)
 
-(defcustom agent-shell-workflow-default-display :display
+(defcustom agent-shell-workflow-default-display :quiet
   "Default display behavior for a dispatched workflow's shell buffer.
 Used when neither the dispatch call nor the workflow spec specifies one.
 One of `:foreground' (alias `focus'; show and select), `:display' (alias
-`show'; show without selecting), `:background' (alias `bury'; do not
+`show'; show without selecting), `:quiet' (remember as the previous
+buffer without displaying), `:background' (alias `bury'; do not
 display, bury a newly created shell), a `display-buffer' action alist, or
 a function called with the buffer."
   :type '(choice (const :tag "Show and select" :foreground)
                  (const :tag "Show without selecting" :display)
+                 (const :tag "Remember without displaying" :quiet)
                  (const :tag "Do not display" :background)
                  (sexp :tag "Action alist or function"))
   :group 'agent-shell-workflow)
@@ -480,7 +482,7 @@ Populate via `agent-shell-workflow-define'.")
 (defun agent-shell-workflow--normalize-display (display)
   "Normalize DISPLAY to a canonical display value, or nil when unspecified.
 Keywords, symbols and strings map to `:foreground' (focus), `:display'
-\(show) or `:background' (bury, background).  A function or a
+\(show), `:quiet', or `:background' (bury, background).  A function or a
 `display-buffer' action alist (a cons) passes through.  Unknown names
 yield nil so the next candidate or the default applies."
   (cond
@@ -491,6 +493,7 @@ yield nil so the next candidate or the default applies."
     (pcase (string-remove-prefix ":" (format "%s" display))
       ((or "foreground" "focus") :foreground)
       ((or "display" "show") :display)
+      ("quiet" :quiet)
       ((or "background" "bury") :background)
       (_ nil)))))
 
@@ -504,9 +507,18 @@ Falls back to `agent-shell-workflow-default-display', then `:display'."
 (defun agent-shell-workflow--show-buffer (buffer display)
   "Present BUFFER according to the normalized DISPLAY value.
 `:foreground' selects it, `:display' shows it without selecting,
+`:quiet' remembers it as the selected window's previous buffer,
 `:background' buries it, an action alist is passed to `display-buffer',
 and a function is called with BUFFER."
   (cond
+   ((eq display :quiet)
+    (unless (eq buffer (window-buffer))
+      (set-window-prev-buffers
+       (selected-window)
+       (cons (list buffer (with-current-buffer buffer (point-min))
+                   (with-current-buffer buffer (point)))
+             (seq-remove (lambda (entry) (eq (car entry) buffer))
+                         (window-prev-buffers))))))
    ((eq display :background)
     (bury-buffer buffer))
    ((eq display :foreground)

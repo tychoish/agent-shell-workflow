@@ -2810,6 +2810,23 @@ and prompt is enqueued for target shell."
           (should-not (agent-shell-workflow--buffer-busy-p buf)))
       (kill-buffer buf))))
 
+(ert-deftest agent-shell-workflow/quiet-display-remembers-previous-buffer ()
+  "Quiet dispatch keeps the selected window and makes the shell previous."
+  (save-window-excursion
+    (let ((origin (window-buffer))
+          (window (selected-window))
+          (shell (generate-new-buffer "*asw-quiet-test*")))
+      (unwind-protect
+          (progn
+            (should (eq (agent-shell-workflow--resolve-display) :quiet))
+            (agent-shell-workflow--show-buffer shell :quiet)
+            (should (eq (selected-window) window))
+            (should (eq (window-buffer window) origin))
+            (should-not (get-buffer-window shell))
+            (switch-to-prev-buffer window)
+            (should (eq (window-buffer window) shell)))
+        (kill-buffer shell)))))
+
 (ert-deftest agent-shell-workflow/create-shell-displays-buffer ()
   "agent-shell-workflow--create-shell displays the buffer in a window."
   (let ((displayed-buffer nil)
@@ -2820,7 +2837,7 @@ and prompt is enqueued for target shell."
                   ((symbol-function 'display-buffer)
                    (lambda (buf &rest _) (setq displayed-buffer buf))))
           (let ((noninteractive nil))
-            (agent-shell-workflow--create-shell "/tmp" "test-config")
+            (agent-shell-workflow--create-shell "/tmp" "test-config" :display)
             (should (eq displayed-buffer test-buf))
             (with-current-buffer test-buf
               (should agent-shell-workflow--new-shell))))

@@ -62,6 +62,7 @@ both are given).  An unrecognized value is ignored.  When neither is given, ~age
 |-------------------------------+----------+-----------------------------------------------|
 | =:foreground=                 | =focus=  | show and select the shell                     |
 | =:display=                    | =show=   | show without selecting                        |
+| =:quiet= (default)             |          | keep window; shell becomes previous buffer    |
 | =:background=                 | =bury=   | do not display; bury a newly created shell    |
 | =display-buffer= action alist |          | passed to =display-buffer=                    |
 | function                      |          | called with the shell buffer                  |
