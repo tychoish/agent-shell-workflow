@@ -120,21 +120,40 @@ and `:review-batch-window' are validated when supplied."
           (push "Review request :expires-at must be a numeric timestamp" errors))))
     (agent-shell-workflow-train--result errors)))
 
-(defun agent-shell-workflow-train-validate-handoff (checkpoint)
+(defun agent-shell-workflow-train-validate-handoff (checkpoint &optional opts)
   "Validate immutable worker handoff CHECKPOINT plist.
 Requires `:train-id', `:task-id', `:objective', `:resource',
-`:expected-revision', `:remaining-limits', and `:schema-version'."
+`:expected-revision', `:remaining-limits', and `:schema-version'.
+Optional OPTS plist supports `:require-verify-command' and `:max-bytes'."
   (let ((errors nil))
     (if (not (and (listp checkpoint) (cl-evenp (length checkpoint))))
         (push "Handoff checkpoint must be a plist" errors)
       (let ((sv (plist-get checkpoint :schema-version)))
         (unless (and (integerp sv) (= sv agent-shell-workflow-train-contract-version))
           (push (format "Unsupported handoff :schema-version: %S" sv) errors)))
-      (dolist (k '(:train-id :task-id :objective :resource))
-        (unless (agent-shell-workflow-train--nonempty-string-p (plist-get checkpoint k))
-          (push (format "Handoff %s must be a non-empty string" k) errors)))
+      (seq-do
+       (lambda (k)
+         (unless (agent-shell-workflow-train--nonempty-string-p (plist-get checkpoint k))
+           (push (format "Handoff %s must be a non-empty string" k) errors)))
+       '(:train-id :task-id :objective :resource))
       (unless (listp (plist-get checkpoint :remaining-limits))
-        (push "Handoff :remaining-limits must be a plist" errors)))
+        (push "Handoff :remaining-limits must be a plist" errors))
+      (when-let* ((links (plist-get checkpoint :denote-links)))
+        (unless (and (listp links)
+                     (seq-every-p #'agent-shell-workflow-train--nonempty-string-p links))
+          (push "Handoff :denote-links must be a list of non-empty strings" errors)))
+      (when-let* ((slices (plist-get checkpoint :file-slices)))
+        (unless (listp slices)
+          (push "Handoff :file-slices must be a list" errors)))
+      (when (and (plist-get opts :require-verify-command)
+                 (not (agent-shell-workflow-train--nonempty-string-p
+                       (plist-get checkpoint :verify-command))))
+        (push "Handoff :verify-command is required" errors))
+      (when-let* ((max-bytes (plist-get opts :max-bytes)))
+        (let ((bytes (string-bytes (prin1-to-string checkpoint))))
+          (when (> bytes max-bytes)
+            (push (format "Handoff exceeds :max-bytes (%d > %d)" bytes max-bytes)
+                  errors)))))
     (agent-shell-workflow-train--result errors)))
 
 (defun agent-shell-workflow-train-validate-ci-observation (obs)

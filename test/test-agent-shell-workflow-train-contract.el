@@ -77,5 +77,24 @@
                               :observed-at 1700000000 :checks nil))
                            :ok))))
 
+(ert-deftest test-asw-train-contract-handoff-opts ()
+  (let ((cp '(:schema-version 1
+              :train-id "tr-1"
+              :task-id "t-1"
+              :objective "Check bounds"
+              :resource "/tmp/wt"
+              :remaining-limits (:max-turns 2 :max-retries 1 :max-duration 600)
+              :denote-links ("20261225T054534"))))
+    (should-not (plist-get (agent-shell-workflow-train-validate-handoff
+                            cp '(:require-verify-command t))
+                           :ok))
+    (should (plist-get (agent-shell-workflow-train-validate-handoff
+                        (plist-put (copy-sequence cp) :verify-command "make test")
+                        '(:require-verify-command t :max-bytes 4096))
+                       :ok))
+    (should-not (plist-get (agent-shell-workflow-train-validate-handoff
+                            cp '(:max-bytes 16))
+                           :ok))))
+
 (provide 'test-agent-shell-workflow-train-contract)
 ;;; test-agent-shell-workflow-train-contract.el ends here

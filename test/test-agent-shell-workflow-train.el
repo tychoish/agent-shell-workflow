@@ -208,5 +208,59 @@
                                      :tasks))
                   3))))))
 
+(ert-deftest test-asw-train-handoff-prompt-checkpoint-and-write-back ()
+  (require 'agent-shell-workflow-task-source)
+  (let* ((tmp-dir (make-temp-file "asw-ckpt-" t))
+         (org-file (make-temp-file "asw-wb-" nil ".org"
+                                   "* Tasks\n** TODO T1\n:PROPERTIES:\n:CUSTOM_ID: t1\n:END:\n"))
+         (agent-shell-workflow-task-source--backends nil)
+         (src (list :backend 'org-denote :file org-file))
+         (train '(:id "tr-h" :revision 2 :resource "/tmp/wt"
+                  :definition (:source-note-id "20261225T054534")
+                  :limits (:max-turns 4 :max-retries 2 :max-duration 1800)
+                  :usage (:turns 1 :retries 0)))
+         (task '(:id "t1" :objective "Implement helper"
+                 :file-slices ("foo.el:1-40")
+                 :verify-command "emacs --batch")))
+    (agent-shell-workflow-task-source-register-builtin)
+    (unwind-protect
+        (let* ((cp (agent-shell-workflow-train-build-handoff
+                    train task
+                    :previous-outcomes (list "o1" "o2" "o3" "o4" "o5" "o6")
+                    :require-verify-command t))
+               (prompt (agent-shell-workflow-train-format-handoff-prompt cp))
+               (ckpt-path (agent-shell-workflow-train-save-checkpoint cp tmp-dir))
+               (loaded (agent-shell-workflow-train-resume-from-checkpoint ckpt-path)))
+          (should (equal (plist-get cp :denote-links) '("20261225T054534")))
+          (should (= (length (plist-get cp :previous-outcomes)) 5))
+          (should (string-match-p "denote:20261225T054534" prompt))
+          (should (string-match-p "Verify: emacs --batch" prompt))
+          (should (equal (plist-get loaded :task-id) "t1"))
+          ;; Tampered checkpoint rejected
+          (with-temp-file ckpt-path
+            (insert (prin1-to-string (plist-put (copy-sequence loaded)
+                                                :objective "tampered"))))
+          (should-error
+           (agent-shell-workflow-train-resume-from-checkpoint ckpt-path))
+          ;; Partial write-back records checkpoint
+          (let ((pwb (agent-shell-workflow-train-write-back-result
+                      cp '(:outcome partial :final nil :summary "halfway")
+                      :task-source src :checkpoint-dir tmp-dir)))
+            (should (plist-get pwb :checkpoint-path))
+            (should (file-regular-p (plist-get pwb :checkpoint-path))))
+          ;; Final completion write-back closes Org heading
+          (agent-shell-workflow-train-write-back-result
+           cp '(:outcome succeeded :final t :summary "done" :evidence "tests ok")
+           :task-source src)
+          (let ((text (with-temp-buffer (insert-file-contents org-file) (buffer-string))))
+            (should (string-match-p "^\\*\\* DONE T1" text))
+            (should (string-match-p "halfway" text))
+            (should (string-match-p "tests ok" text))))
+      (when-let* ((b (find-buffer-visiting org-file)))
+        (with-current-buffer b (set-buffer-modified-p nil))
+        (kill-buffer b))
+      (ignore-errors (delete-file org-file))
+      (ignore-errors (delete-directory tmp-dir t)))))
+
 (provide 'test-agent-shell-workflow-train)
 ;;; test-agent-shell-workflow-train.el ends here

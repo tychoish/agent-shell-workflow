@@ -13,11 +13,25 @@
 (require 'map)
 (require 'seq)
 (require 'subr-x)
+(require 'json)
 (require 'agent-shell-workflow-train-contract)
 
 (declare-function agent-shell-queue-train-create "agent-shell-queue-train" (&rest args))
 (declare-function agent-shell-queue-train-dag-cycle-p "agent-shell-queue-train-contract" (adjacency))
 (declare-function mcpkit-register-prompt "mcpkit" (name service &rest plist))
+(declare-function agent-shell-workflow-task-log-evidence
+                  "agent-shell-workflow-task-source" (source task-ref evidence))
+(declare-function agent-shell-workflow-task-complete
+                  "agent-shell-workflow-task-source" (source task-ref &rest args))
+(declare-function agent-shell-workflow-task-block
+                  "agent-shell-workflow-task-source" (source task-ref reason &rest args))
+(declare-function agent-shell-workflow-task-checkpoint
+                  "agent-shell-workflow-task-source" (source task-ref checkpoint &rest args))
+
+(defcustom agent-shell-workflow-train-handoff-max-bytes 8192
+  "Maximum serialized byte size permitted for compact leaf handoff packets."
+  :type 'integer
+  :group 'agent-shell-workflow)
 
 ;;; Registries
 
@@ -78,11 +92,26 @@ Signals an error with migration guidance if the handler is not registered."
 
 ;;; Immutable Handoff Checkpoints
 
+(defun agent-shell-workflow-train--compact-outcomes (outcomes max-items)
+  "Keep at most MAX-ITEMS entries from OUTCOMES, preserving summary keys."
+  (when outcomes
+    (seq-take outcomes (max 0 max-items))))
+
 (cl-defun agent-shell-workflow-train-build-handoff
-    (train task &key objective expected-revision artifacts previous-outcomes)
+    (train task &key objective expected-revision artifacts previous-outcomes
+           denote-links task-source-ref file-slices verify-command
+           model-tier permission-profile runtime max-bytes
+           require-verify-command)
   "Build and validate an immutable worker handoff checkpoint for TRAIN and TASK."
   (let* ((limits (plist-get train :limits))
          (usage (plist-get train :usage))
+         (def (plist-get train :definition))
+         (eff-links (or denote-links
+                        (plist-get task :denote-links)
+                        (when-let* ((nid (plist-get def :source-note-id)))
+                          (list nid))))
+         (eff-verify (or verify-command (plist-get task :verify-command)))
+         (eff-bytes (or max-bytes agent-shell-workflow-train-handoff-max-bytes))
          (remaining
           (list :max-turns (max 0 (- (or (plist-get limits :max-turns) 0)
                                      (or (plist-get usage :turns) 0)))
@@ -98,15 +127,144 @@ Signals an error with migration guidance if the handler is not registered."
                 :resource (plist-get train :resource)
                 :expected-revision (or expected-revision (plist-get train :revision))
                 :artifacts artifacts
-                :previous-outcomes previous-outcomes
+                :previous-outcomes (agent-shell-workflow-train--compact-outcomes
+                                    previous-outcomes 5)
+                :denote-links eff-links
+                :task-source-ref (or task-source-ref (plist-get task :task-source-ref))
+                :file-slices (or file-slices (plist-get task :file-slices))
+                :verify-command eff-verify
+                :model-tier (or model-tier (plist-get task :model-tier))
+                :permission-profile (or permission-profile
+                                        (plist-get task :permission-profile))
+                :runtime (or runtime (plist-get task :runtime))
                 :authorization (plist-get train :authorization)
                 :remaining-limits remaining
                 :deadline (plist-get train :deadline))))
-    (let ((check (agent-shell-workflow-train-validate-handoff checkpoint)))
+    (when (and (> (string-bytes (prin1-to-string checkpoint)) eff-bytes)
+               (plist-get checkpoint :previous-outcomes))
+      (setq checkpoint (plist-put checkpoint :previous-outcomes
+                                  (agent-shell-workflow-train--compact-outcomes
+                                   (plist-get checkpoint :previous-outcomes) 1))))
+    (let ((check (agent-shell-workflow-train-validate-handoff
+                  checkpoint
+                  (list :max-bytes eff-bytes
+                        :require-verify-command require-verify-command))))
       (unless (plist-get check :ok)
         (error "Invalid handoff checkpoint: %s"
                (string-join (plist-get check :errors) "; ")))
       checkpoint)))
+
+(defun agent-shell-workflow-train-format-handoff-prompt (checkpoint)
+  "Render compact leaf execution prompt from validated CHECKPOINT plist."
+  (let* ((links (plist-get checkpoint :denote-links))
+         (slices (plist-get checkpoint :file-slices))
+         (verify (plist-get checkpoint :verify-command))
+         (rem (plist-get checkpoint :remaining-limits))
+         (parts (delq nil
+                      (list
+                       (format "Task: %s (train %s, rev %s)"
+                               (plist-get checkpoint :task-id)
+                               (plist-get checkpoint :train-id)
+                               (plist-get checkpoint :expected-revision))
+                       (format "Objective: %s" (plist-get checkpoint :objective))
+                       (format "Resource: %s" (plist-get checkpoint :resource))
+                       (when links
+                         (format "Context: %s"
+                                 (mapconcat (lambda (id) (format "denote:%s" id))
+                                            links ", ")))
+                       (when slices
+                         (format "Files: %s"
+                                 (mapconcat (lambda (s) (format "%s" s))
+                                            slices ", ")))
+                       (when verify
+                         (format "Verify: %s" verify))
+                       (when rem
+                         (format "Budget: turns=%s retries=%s duration=%ss"
+                                 (plist-get rem :max-turns)
+                                 (plist-get rem :max-retries)
+                                 (plist-get rem :max-duration)))))))
+    (string-join parts "\n")))
+
+(defun agent-shell-workflow-train--checkpoint-digest (checkpoint)
+  "Return deterministic SHA-256 hex digest over CHECKPOINT without `:digest'."
+  (let ((copy (copy-sequence checkpoint)))
+    (setq copy (plist-put copy :digest nil))
+    (secure-hash 'sha256 (prin1-to-string copy))))
+
+(defun agent-shell-workflow-train-save-checkpoint (checkpoint dir)
+  "Atomically save CHECKPOINT with SHA-256 `:digest' under DIR.
+Returns the saved file path."
+  (make-directory dir t)
+  (let* ((clean (plist-put (copy-sequence checkpoint) :digest nil))
+         (digest (agent-shell-workflow-train--checkpoint-digest clean))
+         (payload (plist-put (copy-sequence clean) :digest digest))
+         (name (format "ckpt-%s-%s.el"
+                       (plist-get checkpoint :train-id)
+                       (plist-get checkpoint :task-id)))
+         (path (expand-file-name name dir))
+         (tmp (concat path ".tmp")))
+    (with-temp-file tmp
+      (let ((print-length nil)
+            (print-level nil))
+        (prin1 payload (current-buffer))))
+    (rename-file tmp path t)
+    path))
+
+(defun agent-shell-workflow-train-resume-from-checkpoint (path)
+  "Load and verify a saved handoff checkpoint from PATH.
+Signals an error on schema mismatch or tampered digest."
+  (let* ((raw (with-temp-buffer
+                (insert-file-contents path)
+                (read (current-buffer))))
+         (stored-digest (plist-get raw :digest))
+         (expected-digest (agent-shell-workflow-train--checkpoint-digest raw))
+         (check (agent-shell-workflow-train-validate-handoff raw)))
+    (unless (plist-get check :ok)
+      (error "Invalid checkpoint schema in %s: %s"
+             path (string-join (plist-get check :errors) "; ")))
+    (unless (and (stringp stored-digest) (equal stored-digest expected-digest))
+      (error "Checkpoint digest mismatch in %s" path))
+    raw))
+
+(cl-defun agent-shell-workflow-train-write-back-result
+    (checkpoint result &key task-source checkpoint-dir)
+  "Bridge structured RESULT submission back to TASK-SOURCE and CHECKPOINT-DIR.
+Dispatches `succeeded', `blocked', `failed', and partial/interrupted outcomes."
+  (let* ((task-ref (or (plist-get checkpoint :task-source-ref)
+                       (plist-get checkpoint :task-id)))
+         (outcome (plist-get result :outcome))
+         (summary (or (plist-get result :summary) (format "%s" outcome)))
+         (evidence (plist-get result :evidence))
+         (final-p (if (plist-member result :final)
+                      (plist-get result :final)
+                    t))
+         (saved-path (when (and checkpoint-dir (not final-p))
+                       (agent-shell-workflow-train-save-checkpoint
+                        (plist-put (copy-sequence checkpoint)
+                                   :last-partial summary)
+                        checkpoint-dir)))
+         (wb-res nil))
+    (when (and task-source (fboundp 'agent-shell-workflow-task-checkpoint))
+      (setq wb-res
+            (cond
+             ((not final-p)
+              (agent-shell-workflow-task-checkpoint
+               task-source task-ref summary :note "partial: "))
+             ((eq outcome 'succeeded)
+              (agent-shell-workflow-task-complete
+               task-source task-ref :summary summary :evidence evidence))
+             ((memq outcome '(blocked failed))
+              (agent-shell-workflow-task-block
+               task-source task-ref summary :evidence evidence))
+             (t
+              (agent-shell-workflow-task-log-evidence
+               task-source task-ref (or evidence summary))))))
+    (list :ok t
+          :task-ref task-ref
+          :outcome outcome
+          :final final-p
+          :checkpoint-path saved-path
+          :write-back wb-res)))
 
 ;;; Safe Pure-Data Plan-to-Template Compilation
 
