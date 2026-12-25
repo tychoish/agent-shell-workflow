@@ -135,8 +135,12 @@ OPS keys: `:list-ready', `:claim', `:checkpoint', `:log-evidence',
     (org-narrow-to-subtree)
     (org-element-map (org-element-parse-buffer) 'link
       (lambda (link)
-        (when (equal (org-element-property :type link) "denote")
-          (org-element-property :path link))))))
+        (let ((type (org-element-property :type link))
+              (raw (org-element-property :raw-link link)))
+          (cond
+           ((equal type "denote") (org-element-property :path link))
+           ((and (stringp raw) (string-prefix-p "denote:" raw))
+            (substring raw 7))))))))
 
 (defun agent-shell-workflow-task-source--org-task-at-point ()
   "Return normalized task plist for the heading at point, or nil."
