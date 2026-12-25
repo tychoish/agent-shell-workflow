@@ -1289,6 +1289,117 @@ CALLBACK, when non-nil, receives the updated context instead of returning it."
   :submit t
   :target :session-reuse)
 
+(defun agent-shell-workflow-github--default-gh-runner (args)
+  "Run `gh' with ARGS and return plist (:exit INT :output STRING)."
+  (with-temp-buffer
+    (let ((code (apply #'call-process "gh" nil t nil args)))
+      (list :exit code :output (buffer-string)))))
+
+(cl-defun agent-shell-workflow-github-observe-pr-threads
+    (repo pr-number &key runner now)
+  "Observe unresolved GraphQL review threads on REPO PR-NUMBER.
+RUNNER is an optional function (ARGS) returning (:exit INT :output STR).
+Returns (:ok BOOL :repository :pr-number :head-sha :unresolved-threads
+:observed-at) or an error plist."
+  (let* ((parts (split-string repo "/"))
+         (owner (car parts))
+         (name (cadr parts))
+         (query (concat "query($owner:String!,$name:String!,$pr:Int!){"
+                        "repository(owner:$owner,name:$name){"
+                        "pullRequest(number:$pr){headRefOid "
+                        "reviewThreads(first:50){nodes{id isResolved path line "
+                        "comments(last:1){nodes{body author{login}}}}}}}}"))
+         (fn (or runner #'agent-shell-workflow-github--default-gh-runner))
+         (res (funcall fn (list "api" "graphql"
+                                "-f" (format "query=%s" query)
+                                "-F" (format "owner=%s" owner)
+                                "-F" (format "name=%s" name)
+                                "-F" (format "pr=%d" pr-number))))
+         (ts (or now (float-time))))
+    (if (not (eql (plist-get res :exit) 0))
+        (list :ok nil :repository repo :pr-number pr-number
+              :error (string-trim (or (plist-get res :output) ""))
+              :observed-at ts)
+      (let* ((data (json-parse-string (plist-get res :output)
+                                      :object-type 'alist :array-type 'list
+                                      :null-object nil :false-object nil))
+             (pr (map-nested-elt data '(data repository pullRequest)))
+             (head-sha (map-elt pr 'headRefOid))
+             (nodes (map-nested-elt pr '(reviewThreads nodes)))
+             (unresolved
+              (thread-last nodes
+                (seq-remove (lambda (n) (map-elt n 'isResolved)))
+                (seq-map (lambda (n)
+                           (let ((last-c (car (map-nested-elt
+                                               n '(comments nodes)))))
+                             (list :id (map-elt n 'id)
+                                   :path (map-elt n 'path)
+                                   :line (map-elt n 'line)
+                                   :author (map-nested-elt last-c '(author login))
+                                   :body (map-elt last-c 'body))))))))
+        (list :ok t
+              :repository repo
+              :pr-number pr-number
+              :head-sha head-sha
+              :unresolved-threads unresolved
+              :observed-at ts)))))
+
+(cl-defun agent-shell-workflow-github-observe-ci-sha
+    (repo branch expected-sha &key (policy 'all-at-head) runner now)
+  "Observe GitHub CI runs for REPO BRANCH strictly matching EXPECTED-SHA.
+Returns a validated strict CI observation plist."
+  (let* ((fn (or runner #'agent-shell-workflow-github--default-gh-runner))
+         (res (funcall fn (list "run" "list" "--repo" repo "--branch" branch
+                                "--limit" "20"
+                                "--json" "databaseId,status,conclusion,headSha,name")))
+         (ts (or now (float-time))))
+    (if (not (eql (plist-get res :exit) 0))
+        (list :repository repo
+              :ref (format "refs/heads/%s" branch)
+              :requested-sha expected-sha
+              :actual-sha nil
+              :policy policy
+              :verdict 'error
+              :checks nil
+              :failing-checks nil
+              :error (string-trim (or (plist-get res :output) ""))
+              :observed-at ts)
+      (let* ((runs (json-parse-string (plist-get res :output)
+                                      :object-type 'alist :array-type 'list
+                                      :null-object nil :false-object nil))
+             (matching (seq-filter (lambda (r)
+                                     (equal (map-elt r 'headSha) expected-sha))
+                                   runs))
+             (checks (seq-map (lambda (r)
+                                (list :id (map-elt r 'databaseId)
+                                      :name (map-elt r 'name)
+                                      :status (map-elt r 'status)
+                                      :conclusion (map-elt r 'conclusion)))
+                              matching))
+             (failing (seq-filter
+                       (lambda (c)
+                         (and (equal (plist-get c :status) "completed")
+                              (not (member (plist-get c :conclusion)
+                                           '("success" "neutral" "skipped")))))
+                       checks))
+             (pending-p (seq-some (lambda (c)
+                                    (not (equal (plist-get c :status) "completed")))
+                                  checks))
+             (verdict (cond
+                       ((null checks) 'pending)
+                       (pending-p 'pending)
+                       (failing 'failed)
+                       (t 'succeeded))))
+        (list :repository repo
+              :ref (format "refs/heads/%s" branch)
+              :requested-sha expected-sha
+              :actual-sha (and checks expected-sha)
+              :policy policy
+              :verdict verdict
+              :checks checks
+              :failing-checks failing
+              :observed-at ts)))))
+
 (provide 'agent-shell-workflow-github)
 
 ;;; agent-shell-workflow-github.el ends here

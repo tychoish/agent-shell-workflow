@@ -111,5 +111,73 @@
     (should (eq (plist-get r3 :action) 'blocked))
     (should (equal (plist-get r3 :reason) "repeated-failure-fingerprint"))))
 
+(ert-deftest test-asw-pr-loop-and-outbound-auth-gates ()
+  (let ((agent-shell-workflow-worker--bindings (make-hash-table :test #'equal))
+        (stopped nil)
+        (parked nil))
+    ;; Option A default blocks push & pr-comment
+    (let* ((ci (agent-shell-workflow-ci-loop-stage
+                :id "ci-auth" :repository "tychoish/foo" :branch "b"
+                :expected-sha test-ci-pilot--sha1 :resource "/tmp/wt" :now 1000))
+           (ci-opt-b (plist-put (copy-sequence ci) :auto-push t)))
+      (should-not (plist-get (agent-shell-workflow-ci-loop-check-outbound-auth
+                              ci 'push)
+                             :authorized))
+      (should (plist-get (agent-shell-workflow-ci-loop-check-outbound-auth
+                          ci-opt-b 'push)
+                         :authorized)))
+    ;; PR loop wakes only on new unresolved threads, releases worker, parks draft
+    (let* ((p0 (agent-shell-workflow-pr-loop-stage
+                :id "pr-1" :repository "tychoish/foo" :pr-number 42
+                :branch "feat" :resource "/tmp/wt" :now 1000))
+           (p1 (agent-shell-workflow-pr-loop-activate p0 1005))
+           (obs1 (list :unresolved-threads '((:id "th-1" :body "Fix nit"))))
+           (s1 (agent-shell-workflow-pr-loop-step-observation p1 obs1 1010))
+           (p2 (plist-get s1 :loop)))
+      (should (eq (plist-get s1 :action) 'dispatch-triage))
+      (agent-shell-workflow-worker-bind
+       (plist-get s1 :attempt-id) :target-id "work.9.pr" :checkout "/tmp/wt")
+      (let* ((after (agent-shell-workflow-pr-loop-after-triage
+                     p2 '((:thread-id "th-1" :reply "Done"))
+                     :worker-stopper (lambda (tid) (push tid stopped))
+                     :hitl-fn (lambda (_l act pl) (setq parked (cons act pl)) 'hitl-1)))
+             (p3 (plist-get after :loop)))
+        (should (eq (plist-get after :status) 'needs-human))
+        (should (equal stopped '("work.9.pr")))
+        (should (eq (car parked) 'pr-comment))
+        ;; Reactivated loop ignores already-seen thread th-1
+        (let* ((p3a (plist-put (copy-sequence p3) :state 'active))
+               (s2 (agent-shell-workflow-pr-loop-step-observation p3a obs1 1020)))
+          (should (eq (plist-get s2 :action) 'wait)))))))
+
+(ert-deftest test-asw-coordinator-reconcile-and-lifecycle ()
+  (let* ((ci (agent-shell-workflow-ci-loop-activate
+              (agent-shell-workflow-ci-loop-stage
+               :id "ci-rec" :repository "tychoish/foo" :branch "main"
+               :expected-sha test-ci-pilot--sha1 :resource "/tmp/wt" :now 1000)
+              1001))
+         (pr (agent-shell-workflow-pr-loop-activate
+              (agent-shell-workflow-pr-loop-stage
+               :id "pr-rec" :repository "tychoish/foo" :pr-number 7
+               :branch "feat" :resource "/tmp/wt" :now 1000)
+              1001))
+         (woken-ids nil)
+         (res (agent-shell-workflow-coordinator-reconcile-loops
+               (list ci pr)
+               :ci-observer (lambda (_l)
+                              (list :verdict 'pending
+                                    :actual-sha test-ci-pilot--sha1))
+               :pr-observer (lambda (_l)
+                              (list :unresolved-threads '((:id "t-new"))))
+               :dispatcher-fn (lambda (loop _step)
+                                (push (plist-get loop :id) woken-ids))
+               :now 1010)))
+    (should (= (plist-get res :woken) 1))
+    (should (equal woken-ids '("pr-rec")))
+    (should (plist-get (agent-shell-workflow-coordinator-start
+                        :register-mcp-p nil :reconcile-interval 30)
+                       :running))
+    (should-not (plist-get (agent-shell-workflow-coordinator-stop) :running))))
+
 (provide 'test-agent-shell-workflow-ci-loop)
 ;;; test-agent-shell-workflow-ci-loop.el ends here
