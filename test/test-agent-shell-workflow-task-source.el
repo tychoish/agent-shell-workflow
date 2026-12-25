@@ -1,7 +1,7 @@
 ;;; test-agent-shell-workflow-task-source.el --- Task-source adapter tests -*- lexical-binding: t; -*-
 
 ;;; Commentary:
-;; ERT tests for Org/Denote and Beads task-source adapters.
+;; ERT tests for Org/Denote, Beads (`bd'), and `beads_rust' (`br') adapters.
 
 ;;; Code:
 
@@ -131,14 +131,102 @@ See [[denote:20261225T054534][Fleet plan]].
                            "bd-not-found"))))
       (delete-directory dir t))))
 
+(ert-deftest test-asw-task-source-br-mocked-runner ()
+  (let* ((dir (make-temp-file "asw-br-" t))
+         (calls nil)
+         (agent-shell-workflow-task-source--backends nil)
+         (agent-shell-workflow-task-br-runner
+          (lambda (_dir args)
+            (push args calls)
+            (pcase (car args)
+              ("ready"
+               (list :exit 0
+                     :output "[{\"id\":\"br-1\",\"title\":\"T\",\"status\":\"open\",\"labels\":[\"tier:fast\",\"denote:2026X\"]}]"))
+              ("fail-cmd" (list :exit 1 :output "boom"))
+              (_ (list :exit 0 :output "{}")))))
+         (src (list :backend 'br :dir dir)))
+    (unwind-protect
+        (progn
+          (agent-shell-workflow-task-source-register-builtin)
+          (make-directory (expand-file-name ".beads" dir))
+          (let ((task (car (plist-get (agent-shell-workflow-task-list-ready src)
+                                      :tasks))))
+            (should (equal (plist-get task :id) "br-1"))
+            (should (equal (plist-get task :model-tier) "fast"))
+            (should (equal (plist-get task :denote-links) '("2026X"))))
+          (agent-shell-workflow-task-claim src "br-1" :actor "bot")
+          (agent-shell-workflow-task-checkpoint src "br-1" "cp")
+          (agent-shell-workflow-task-complete src "br-1" :summary "ok" :evidence "ev")
+          (agent-shell-workflow-task-block src "br-1" "why")
+          (let ((all (reverse calls)))
+            (should (member '("update" "br-1" "--claim" "--assignee" "bot" "--json") all))
+            (should (member '("update" "br-1" "--append-notes" "cp" "--json") all))
+            (should (member '("comments" "add" "br-1" "--message" "ev" "--json") all))
+            (should (member '("close" "br-1" "--reason" "ok" "--json") all))
+            (should (member '("update" "br-1" "--status" "blocked"
+                              "--append-notes" "why" "--json")
+                            all)))
+          (let ((err (agent-shell-workflow-task-source--br-run src '("fail-cmd"))))
+            (should-not (plist-get err :ok))
+            (should (equal (plist-get err :reason) "br-failed"))
+            (should (equal (plist-get err :error) "boom"))))
+      (delete-directory dir t))))
+
+(ert-deftest test-asw-task-source-br-missing-setup ()
+  (let* ((dir (make-temp-file "asw-nobr-" t))
+         (agent-shell-workflow-task-source--backends nil)
+         (agent-shell-workflow-task-br-runner (lambda (&rest _) (list :exit 0 :output "[]")))
+         (src (list :backend 'br :dir dir)))
+    (unwind-protect
+        (progn
+          (agent-shell-workflow-task-source-register-builtin)
+          (let ((res (agent-shell-workflow-task-list-ready src)))
+            (should-not (plist-get res :ok))
+            (should (equal (plist-get res :reason) "beads-not-initialized")))
+          (let ((agent-shell-workflow-task-br-runner nil)
+                (agent-shell-workflow-task-source-br-program "br-does-not-exist-xyz"))
+            (should (equal (plist-get (agent-shell-workflow-task-list-ready src)
+                                      :reason)
+                           "br-not-found"))))
+      (delete-directory dir t))))
+
+(ert-deftest test-asw-task-source-br-run-uses-cwd-and-no-color ()
+  (let ((captured nil)
+        (agent-shell-workflow-task-source-br-program "br-test"))
+    (cl-letf (((symbol-function 'call-process)
+               (lambda (prog _in _buf _disp &rest args)
+                 (setq captured (list :prog prog
+                                      :args args
+                                      :dir default-directory
+                                      :no-color (member "NO_COLOR=1" process-environment)))
+                 (insert "[]")
+                 0)))
+      (let ((res (agent-shell-workflow-task-source--run-br
+                  "/tmp/some-repo" '("ready" "--json"))))
+        (should (eql (plist-get res :exit) 0))
+        (should (equal (plist-get res :output) "[]"))
+        (should (equal (plist-get captured :prog) "br-test"))
+        (should (equal (plist-get captured :args) '("ready" "--json")))
+        (should-not (member "-C" (plist-get captured :args)))
+        (should (equal (plist-get captured :dir) "/tmp/some-repo/"))
+        (should (plist-get captured :no-color))))))
+
 (ert-deftest test-asw-task-source-detect-source ()
   (let ((dir (make-temp-file "asw-det-" t)))
     (unwind-protect
         (progn
           (should-not (agent-shell-workflow-task-detect-source dir))
           (make-directory (expand-file-name ".beads" dir))
-          (should (eq (plist-get (agent-shell-workflow-task-detect-source dir) :backend)
-                      'beads)))
+          (cl-letf (((symbol-function 'executable-find)
+                     (lambda (prog) (and (equal prog "bd") "/bin/bd"))))
+            (should (eq (plist-get (agent-shell-workflow-task-detect-source dir)
+                                   :backend)
+                        'beads)))
+          (cl-letf (((symbol-function 'executable-find)
+                     (lambda (prog) (and (equal prog "br") "/bin/br"))))
+            (should (eq (plist-get (agent-shell-workflow-task-detect-source dir)
+                                   :backend)
+                        'br))))
       (delete-directory dir t))))
 
 (provide 'test-agent-shell-workflow-task-source)

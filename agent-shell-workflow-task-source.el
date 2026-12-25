@@ -2,9 +2,10 @@
 
 ;;; Commentary:
 ;; Normalized adapter protocol (`list-ready', `claim', `checkpoint',
-;; `log-evidence', `complete', `block') over Org/Denote plans and Beads
-;; (`bd') issue trackers.  A SOURCE is a plist such as
-;; (:backend org-denote :file PATH) or (:backend beads :dir REPO).
+;; `log-evidence', `complete', `block') over Org/Denote plans, Beads
+;; (`bd'), and beads_rust (`br') issue trackers.  A SOURCE is a plist
+;; such as (:backend org-denote :file PATH), (:backend beads :dir REPO),
+;; or (:backend br :dir REPO).
 ;;
 ;; Org mutations use native Org APIs only.  Denote/orgx helpers are used
 ;; when present (`fboundp'), never required.  Load-time pure.
@@ -36,6 +37,15 @@ When nil, `agent-shell-workflow-task-source--run-bd' is used.")
   :type 'string
   :group 'agent-shell-workflow)
 
+(defvar agent-shell-workflow-task-br-runner nil
+  "Optional function (DIR ARGS) returning (:exit INT :output STRING).
+When nil, `agent-shell-workflow-task-source--run-br' is used.")
+
+(defcustom agent-shell-workflow-task-source-br-program "br"
+  "Executable name of the `beads_rust' (`br') CLI."
+  :type 'string
+  :group 'agent-shell-workflow)
+
 ;;; Registry
 
 (defun agent-shell-workflow-task-source-register (backend ops)
@@ -61,8 +71,16 @@ OPS keys: `:list-ready', `:claim', `:checkpoint', `:log-evidence',
          (string-suffix-p ".org" note-or-file))
     (list :backend 'org-denote :file (expand-file-name note-or-file)))
    ((and (stringp dir) (file-directory-p (expand-file-name ".beads" dir)))
-    (list :backend 'beads :dir (expand-file-name dir)))
+    (list :backend (agent-shell-workflow-task-source--detect-beads-backend)
+          :dir (expand-file-name dir)))
    (t nil)))
+
+(defun agent-shell-workflow-task-source--detect-beads-backend ()
+  "Return `br' when only the `br' executable is available, else `beads'."
+  (if (and (not (executable-find agent-shell-workflow-task-source-bd-program))
+           (executable-find agent-shell-workflow-task-source-br-program))
+      'br
+    'beads))
 
 ;;; Public uniform API
 
@@ -248,7 +266,7 @@ OPS keys: `:list-ready', `:claim', `:checkpoint', `:log-evidence',
      (agent-shell-workflow-task-source--org-log
       (format "Blocked: %s" reason)))))
 
-;;; Beads backend
+;;; Beads (`bd') and beads_rust (`br') backends
 
 (defun agent-shell-workflow-task-source--run-bd (dir args)
   "Run bd with ARGS in DIR; return (:exit INT :output STRING)."
@@ -258,33 +276,72 @@ OPS keys: `:list-ready', `:claim', `:checkpoint', `:log-evidence',
                        "-C" dir args)))
       (list :exit code :output (buffer-string)))))
 
-(defun agent-shell-workflow-task-source--beads-preflight (source)
-  "Return nil when SOURCE's Beads setup is usable, else an error plist."
+(defun agent-shell-workflow-task-source--run-br (dir args)
+  "Run br with ARGS in DIR with color disabled.
+Return (:exit INT :output STRING)."
+  (let ((default-directory (file-name-as-directory dir))
+        (process-environment (cons "NO_COLOR=1" process-environment)))
+    (with-temp-buffer
+      (let ((code (apply #'call-process
+                         agent-shell-workflow-task-source-br-program
+                         nil t nil args)))
+        (list :exit code :output (buffer-string))))))
+
+(defun agent-shell-workflow-task-source--cli-preflight
+    (source program runner not-found-reason)
+  "Return nil when SOURCE's Beads CLI setup is usable, else an error plist.
+PROGRAM is the executable name, RUNNER is an optional mock function, and
+NOT-FOUND-REASON is returned when PROGRAM cannot be found."
   (let ((dir (plist-get source :dir)))
     (cond
-     ((and (null agent-shell-workflow-task-beads-runner)
-           (not (executable-find agent-shell-workflow-task-source-bd-program)))
-      (list :ok nil :reason "bd-not-found" :error "bd executable not found"))
+     ((and (null runner) (not (executable-find program)))
+      (list :ok nil :reason not-found-reason
+            :error (format "%s executable not found" program)))
      ((not (and dir (file-directory-p (expand-file-name ".beads" dir))))
       (list :ok nil :reason "beads-not-initialized"
             :error (format "No .beads directory under %s" dir))))))
 
-(defun agent-shell-workflow-task-source--beads-run (source args)
-  "Run bd ARGS plus --json for SOURCE; return (:ok BOOL :data X ...)."
-  (or (agent-shell-workflow-task-source--beads-preflight source)
+(defun agent-shell-workflow-task-source--cli-run
+    (source program default-runner custom-runner
+            not-found-reason fail-reason args)
+  "Run ARGS plus --json for SOURCE using CUSTOM-RUNNER or DEFAULT-RUNNER.
+PROGRAM, NOT-FOUND-REASON, and FAIL-REASON label preflight and exit errors."
+  (or (agent-shell-workflow-task-source--cli-preflight
+       source program custom-runner not-found-reason)
       (let* ((dir (plist-get source :dir))
-             (runner (or agent-shell-workflow-task-beads-runner
-                         #'agent-shell-workflow-task-source--run-bd))
+             (runner (or custom-runner default-runner))
              (res (funcall runner dir (append args (list "--json"))))
              (out (string-trim (or (plist-get res :output) ""))))
         (if (not (eql (plist-get res :exit) 0))
-            (list :ok nil :reason "bd-failed" :error out)
+            (list :ok nil :reason fail-reason :error out)
           (condition-case nil
               (list :ok t :data (unless (string-empty-p out)
                                   (json-parse-string
                                    out :object-type 'alist :array-type 'list
                                    :null-object nil :false-object nil)))
             (error (list :ok t :data out)))))))
+
+(defun agent-shell-workflow-task-source--beads-run (source args)
+  "Run bd ARGS plus --json for SOURCE; return (:ok BOOL :data X ...)."
+  (agent-shell-workflow-task-source--cli-run
+   source
+   agent-shell-workflow-task-source-bd-program
+   #'agent-shell-workflow-task-source--run-bd
+   agent-shell-workflow-task-beads-runner
+   "bd-not-found"
+   "bd-failed"
+   args))
+
+(defun agent-shell-workflow-task-source--br-run (source args)
+  "Run br ARGS plus --json for SOURCE; return (:ok BOOL :data X ...)."
+  (agent-shell-workflow-task-source--cli-run
+   source
+   agent-shell-workflow-task-source-br-program
+   #'agent-shell-workflow-task-source--run-br
+   agent-shell-workflow-task-br-runner
+   "br-not-found"
+   "br-failed"
+   args))
 
 (defun agent-shell-workflow-task-source--beads-label-value (labels prefixes)
   "Return value of first label in LABELS starting with one of PREFIXES."
@@ -309,47 +366,44 @@ OPS keys: `:list-ready', `:claim', `:checkpoint', `:log-evidence',
                              (substring l 7)))
                          labels))))
 
-(defun agent-shell-workflow-task-source--beads-list-ready (source)
-  "List ready issues from SOURCE via `bd ready'."
-  (let ((res (agent-shell-workflow-task-source--beads-run source '("ready"))))
-    (if (plist-get res :ok)
-        (list :ok t
-              :tasks (seq-map #'agent-shell-workflow-task-source--beads-task
-                              (plist-get res :data)))
-      res)))
-
-(defun agent-shell-workflow-task-source--beads-claim (source ref actor _session)
-  "Claim REF in SOURCE for ACTOR."
-  (agent-shell-workflow-task-source--beads-run
-   source (append (list "update" ref "--claim")
-                  (when actor (list "--assignee" actor)))))
-
-(defun agent-shell-workflow-task-source--beads-checkpoint (source ref text)
-  "Append checkpoint TEXT to REF notes in SOURCE."
-  (agent-shell-workflow-task-source--beads-run
-   source (list "update" ref "--append-notes" text)))
-
-(defun agent-shell-workflow-task-source--beads-log (source ref text)
-  "Add comment TEXT to REF in SOURCE."
-  (agent-shell-workflow-task-source--beads-run
-   source (list "comments" "add" ref text)))
-
-(defun agent-shell-workflow-task-source--beads-complete (source ref summary)
-  "Close REF in SOURCE with SUMMARY."
-  (agent-shell-workflow-task-source--beads-run
-   source (append (list "close" ref)
-                  (when summary (list "--reason" summary)))))
-
-(defun agent-shell-workflow-task-source--beads-block (source ref reason)
-  "Mark REF blocked in SOURCE with REASON."
-  (agent-shell-workflow-task-source--beads-run
-   source (list "update" ref "--status" "blocked" "--append-notes" reason)))
+(defun agent-shell-workflow-task-source--make-beads-ops (run-fn comment-args-fn)
+  "Build a task-source ops plist using RUN-FN and COMMENT-ARGS-FN.
+COMMENT-ARGS-FN receives (REF TEXT) and returns CLI arguments."
+  (list
+   :list-ready
+   (lambda (source)
+     (let ((res (funcall run-fn source '("ready"))))
+       (if (plist-get res :ok)
+           (list :ok t
+                 :tasks (seq-map #'agent-shell-workflow-task-source--beads-task
+                                 (plist-get res :data)))
+         res)))
+   :claim
+   (lambda (source ref actor _session)
+     (funcall run-fn source
+              (append (list "update" ref "--claim")
+                      (when actor (list "--assignee" actor)))))
+   :checkpoint
+   (lambda (source ref text)
+     (funcall run-fn source (list "update" ref "--append-notes" text)))
+   :log-evidence
+   (lambda (source ref text)
+     (funcall run-fn source (funcall comment-args-fn ref text)))
+   :complete
+   (lambda (source ref summary)
+     (funcall run-fn source
+              (append (list "close" ref)
+                      (when summary (list "--reason" summary)))))
+   :block
+   (lambda (source ref reason)
+     (funcall run-fn source
+              (list "update" ref "--status" "blocked" "--append-notes" reason)))))
 
 ;;; Built-in backend registration (explicit; call once)
 
 ;;;###autoload
 (defun agent-shell-workflow-task-source-register-builtin ()
-  "Register the built-in `org-denote' and `beads' backends."
+  "Register the built-in `org-denote', `beads', and `br' backends."
   (agent-shell-workflow-task-source-register
    'org-denote
    (list :list-ready #'agent-shell-workflow-task-source--org-list-ready
@@ -360,12 +414,14 @@ OPS keys: `:list-ready', `:claim', `:checkpoint', `:log-evidence',
          :block #'agent-shell-workflow-task-source--org-block))
   (agent-shell-workflow-task-source-register
    'beads
-   (list :list-ready #'agent-shell-workflow-task-source--beads-list-ready
-         :claim #'agent-shell-workflow-task-source--beads-claim
-         :checkpoint #'agent-shell-workflow-task-source--beads-checkpoint
-         :log-evidence #'agent-shell-workflow-task-source--beads-log
-         :complete #'agent-shell-workflow-task-source--beads-complete
-         :block #'agent-shell-workflow-task-source--beads-block))
+   (agent-shell-workflow-task-source--make-beads-ops
+    #'agent-shell-workflow-task-source--beads-run
+    (lambda (ref text) (list "comments" "add" ref text))))
+  (agent-shell-workflow-task-source-register
+   'br
+   (agent-shell-workflow-task-source--make-beads-ops
+    #'agent-shell-workflow-task-source--br-run
+    (lambda (ref text) (list "comments" "add" ref "--message" text))))
   t)
 
 (provide 'agent-shell-workflow-task-source)
