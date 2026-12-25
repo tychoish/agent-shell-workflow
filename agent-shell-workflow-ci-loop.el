@@ -221,13 +221,13 @@ Returns (:loop NEW-LOOP :status SYM :reason STR)."
 (defvar agent-shell-workflow-coordinator--running nil
   "Non-nil while the persistent coordinator daemon loop is active.")
 
-;;; Outbound Authorization Gates (Option A safe default; Option B opt-in)
+;;; Outbound Authorization Gates
 
 (cl-defun agent-shell-workflow-ci-loop-check-outbound-auth
     (loop action &key now)
   "Check whether LOOP authorizes outbound ACTION (`push' or `pr-comment').
-Default is Option A (deny unless explicitly pre-authorized via `:auto-push',
-`:allow-pr-comment', or a matching `:authorization' grant)."
+Denies by default unless explicitly pre-authorized via `:auto-push',
+`:allow-pr-comment', or a matching `:authorization' grant."
   (let ((auth (plist-get loop :authorization))
         (resource (plist-get loop :resource))
         (ts (or now (float-time))))

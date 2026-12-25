@@ -115,16 +115,16 @@
   (let ((agent-shell-workflow-worker--bindings (make-hash-table :test #'equal))
         (stopped nil)
         (parked nil))
-    ;; Option A default blocks push & pr-comment
+    ;; Default blocks push & pr-comment unless explicitly opted in
     (let* ((ci (agent-shell-workflow-ci-loop-stage
                 :id "ci-auth" :repository "tychoish/foo" :branch "b"
                 :expected-sha test-ci-pilot--sha1 :resource "/tmp/wt" :now 1000))
-           (ci-opt-b (plist-put (copy-sequence ci) :auto-push t)))
+           (ci-auto-push (plist-put (copy-sequence ci) :auto-push t)))
       (should-not (plist-get (agent-shell-workflow-ci-loop-check-outbound-auth
                               ci 'push)
                              :authorized))
       (should (plist-get (agent-shell-workflow-ci-loop-check-outbound-auth
-                          ci-opt-b 'push)
+                          ci-auto-push 'push)
                          :authorized)))
     ;; PR loop wakes only on new unresolved threads, releases worker, parks draft
     (let* ((p0 (agent-shell-workflow-pr-loop-stage
