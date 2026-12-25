@@ -1585,10 +1585,27 @@ CTX is the workflow context; SUBMIT is non-nil to submit the prompt."
                                            #'agent-shell-workflow--workspace-action-post)))
                          (agent-shell-workflow--workspace-action-post shell-buffer ctx resp)))))))))
 
+(declare-function agent-shell-queue-set-active-plan "agent-shell-queue-plan-close"
+                  (plan-id &optional buffer))
+
+(defun agent-shell-workflow--maybe-record-active-plan (spec ctx shell-buffer)
+  "Record Denote plan ID from SPEC/CTX on SHELL-BUFFER when available."
+  (when (and (buffer-live-p shell-buffer)
+             (fboundp 'agent-shell-queue-set-active-plan))
+    (let* ((id (and spec (agent-shell-workflow-spec-id spec)))
+           (args (plist-get ctx :args))
+           (plan-id (or (plist-get ctx :plan-id)
+                        (plist-get args :plan-id)
+                        (and (memq id '(denote-plan-next-task denote-plan-close))
+                             (plist-get args :note)))))
+      (when (and (stringp plan-id) (not (string-empty-p plan-id)))
+        (agent-shell-queue-set-active-plan plan-id shell-buffer)))))
+
 (defun agent-shell-workflow--dispatch-to-buffer (spec ctx shell-buffer submit)
   "Insert and optionally submit prompt in SHELL-BUFFER for SPEC and CTX.
 Routes dispatches through `agent-shell-queue' when available so all
 workflow runs share unified history, persistence, and post-op execution."
+  (agent-shell-workflow--maybe-record-active-plan spec ctx shell-buffer)
   (let ((do-insert
          (lambda ()
            (if (and (fboundp 'agent-shell-queue-enqueue-with-spec)

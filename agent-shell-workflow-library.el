@@ -66,7 +66,7 @@ to record progress and evidence. Verify the work and keep the plan current."
   :submit t :target :session-reuse)
 
 (agent-shell-workflow-define denote-plan-close
-  :doc "Prepare a Denote plan for closeout"
+  :doc "Prepare a Denote plan for closeout (prefer the zero-LLM [Close Plan] button when all tasks are DONE)"
   :category "Planning"
   :args ((note :prompt "Plan identifier or path: "))
   :template "Review Denote plan {{args.note}} for closeout. Discover and call
