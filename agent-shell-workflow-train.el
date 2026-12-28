@@ -514,7 +514,7 @@ defaults to nil (deny-by-default: nothing runs unattended unless granted)."
                   :context-policy 'fresh
                   :prompt-arguments '((:name "repository" :description "owner/repo" :required t)
                                       (:name "branch" :description "Topic branch" :required t))
-                  :prompt-template "Repair failing CI for {{repository}} on {{branch}}. Submit structured result and end turn."
+                  :prompt-template "Repair failing CI for {{repository}} on {{branch}}. Call `magit_dash_ci_fetch_artifacts` on the `magit-dash` MCP service to fetch logs and triage artifacts, then submit a structured result and end turn."
                   :default-limits '(:max-turns 6 :max-retries 4 :max-duration 7200
                                     :max-repairs 3 :max-observations 240))
             (list :id 'pr-review-cycle :version 1
@@ -526,7 +526,7 @@ defaults to nil (deny-by-default: nothing runs unattended unless granted)."
                   :declared-branches '(approve revise defer cancel)
                   :context-policy 'fresh
                   :prompt-arguments '((:name "pull_request" :description "PR number" :required t))
-                  :prompt-template "Prepare bounded response proposals for PR #{{pull_request}}. Do not publish without approval."
+                  :prompt-template "Prepare bounded response proposals for PR #{{pull_request}}. Call `magit_dash_pr_review_artifacts` on the `magit-dash` MCP service to collect review comments locally. Do not publish without approval."
                   :default-limits '(:max-turns 6 :max-retries 3 :max-duration 7200))
             (list :id 'mail-triage :version 1
                   :description "Classify mail batches and extract actionable Org/reply proposals."
