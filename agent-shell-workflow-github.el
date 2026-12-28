@@ -495,25 +495,31 @@ asynchronously."
         updated-ctx))))
 
 (agent-shell-workflow-define fix-ci
-  :doc "Download CI artifacts to local filesystem and prompt agent to fix build failure"
+  :doc "Direct the agent to fetch failing CI artifacts via MCP and fix the build failure"
   :category "CI/CD"
   :args ((repo :prompt "Repository: " :optional t)
-         (run-id :prompt "Run ID: " :type integer :optional t))
-  :pre-op #'agent-shell-workflow-library--fix-ci-pre-op
-  :template "Investigate and fix the CI failure in {{args.repo}} (run #{{args.run-id}}).
+         (run-id :prompt "Run ID: " :type integer :optional t)
+         (branch :prompt "Branch: " :optional t))
+  :template "Fix the failing CI tasks in {{args.repo}} (run #{{args.run-id}}, branch {{args.branch}}).
 
-## CI Artifacts:
-- Failed step log: `{{ci-log-file}}`
-- Failing jobs metadata: `{{ci-jobs-file}}`
-- CI triage index: `{{ci-index-file}}`
+First, discover and call `magit_dash_ci_fetch_artifacts` on the `magit-dash`
+MCP service with the available arguments (`repo`, optional `run_id`, optional
+`branch`, and `root` matching this workspace checkout). It runs asynchronously
+off the main thread and returns paths to the downloaded artifacts:
+- Failed step log (`log_file`)
+- Failing jobs metadata (`jobs_file`)
+- CI triage index (`index_file`)
+- Fix plan path (`plan_file`)
 
-Do NOT read the entire log file into context. Inspect the logs as files using search or tail inspection (failures typically appear in the last 150-200 lines).
+Do NOT read the entire log file into context. Inspect the logs as files using
+search or tail inspection (failures typically appear in the last 150-200 lines).
 
 ## Instructions:
-1. Analyze failure in `{{ci-log-file}}` (search FAIL, errors, panics, or lint failures).
-2. Write structured fix plan to `{{ci-plan-file}}` (root cause, action items, verification).
-3. Present fix plan to user and ask confirmation before modifying source files.
-4. Implement targeted fix and verify with narrow tests."
+1. Call `magit_dash_ci_fetch_artifacts` (if it returns `status: \"no-failing-run\"`, inspect `recent_runs` and confirm which run to target).
+2. Analyze failures in `log_file` (search FAIL, errors, panics, or lint failures).
+3. Write a structured fix plan to `plan_file` (root cause, action items, verification).
+4. Present the fix plan to the user and ask confirmation before modifying source files.
+5. Implement a targeted fix and verify with narrow tests."
   :submit t
   :target :session-reuse
   :buffer-display :background

@@ -621,7 +621,7 @@ match-data `replace-regexp-in-string' relies on for subsequent matches."
       (delete-directory tmp-dir t))))
 
 (ert-deftest agent-shell-workflow/library-fix-ci-saves-files-and-renders-template ()
-  "fix-ci pre-op saves logs/jobs/index to filesystem and renders template with paths."
+  "Legacy fix-ci pre-op saves logs/jobs/index to filesystem without inlining logs."
   (let ((tmp-dir (make-temp-file "asq-fix-ci-test-" t)))
     (unwind-protect
         (cl-letf (((symbol-function (quote agent-shell-workflow-library--project-root))
@@ -635,34 +635,39 @@ match-data `replace-regexp-in-string' relies on for subsequent matches."
                        "{\"jobs\":[{\"name\":\"test\",\"conclusion\":\"failure\"}]}")
                       (t
                        "X Run #123 (Workflow: CI, Branch: main)")))))
-          (let* ((spec (agent-shell-workflow-get (quote fix-ci)))
-                 (ctx (agent-shell-workflow-library--fix-ci-pre-op
+          (let* ((ctx (agent-shell-workflow-library--fix-ci-pre-op
                        (list :args (list :repo "org/app" :run-id 123))))
                  (log-path (expand-file-name (plist-get ctx :ci-log-file) tmp-dir))
                  (jobs-path (expand-file-name (plist-get ctx :ci-jobs-file) tmp-dir))
-                 (index-path (expand-file-name (plist-get ctx :ci-index-file) tmp-dir))
-                 (rendered (agent-shell-workflow-render (agent-shell-workflow-spec-template spec) ctx)))
-            ;; Files exist on disk
+                 (index-path (expand-file-name (plist-get ctx :ci-index-file) tmp-dir)))
             (should (file-exists-p log-path))
             (should (file-exists-p jobs-path))
             (should (file-exists-p index-path))
-            ;; Content was written
             (with-temp-buffer
               (insert-file-contents log-path)
               (should (string-match-p "TestWidget" (buffer-string))))
             (with-temp-buffer
               (insert-file-contents index-path)
               (should (string-match-p "CI Triage Index" (buffer-string))))
-            ;; Rendered template refers to files and gives triage guidance
-            (should (string-match-p "\\.agent/fix-ci/[^/]+/run-123-logs\\.txt" rendered))
-            (should (string-match-p "\\.agent/fix-ci/[^/]+/run-123-jobs\\.json" rendered))
-            (should (string-match-p "\\.agent/fix-ci/[^/]+/ci-triage-index\\.md" rendered))
-            (should (string-match-p "\\.agent/fix-ci/[^/]+/fix-plan\\.md" rendered))
-            (should (string-match-p "Do NOT read the entire log file into context" rendered))
-            (should (string-match-p "150-200 lines" rendered))
-            ;; Rendered template does NOT inline the entire log body or full page
-            (should-not (string-match-p "widget_test\\.go:42" rendered))))
+            (should (string-match-p "\\.agent/fix-ci/[^/]+/run-123-logs\\.txt" (plist-get ctx :ci-log-file)))
+            (should (string-match-p "\\.agent/fix-ci/[^/]+/run-123-jobs\\.json" (plist-get ctx :ci-jobs-file)))
+            (should (string-match-p "\\.agent/fix-ci/[^/]+/ci-triage-index\\.md" (plist-get ctx :ci-index-file)))
+            (should (string-match-p "\\.agent/fix-ci/[^/]+/fix-plan\\.md" (plist-get ctx :ci-plan-file)))))
       (delete-directory tmp-dir t))))
+
+(ert-deftest agent-shell-workflow/fix-ci-tool-based-directive ()
+  "fix-ci skips pre-op and directs the agent to call `magit_dash_ci_fetch_artifacts'."
+  (let* ((spec (agent-shell-workflow-get 'fix-ci))
+         (rendered (agent-shell-workflow-render
+                    (agent-shell-workflow-spec-template spec)
+                    (list :args (list :repo "org/app" :run-id 123 :branch "main")))))
+    (should-not (agent-shell-workflow-spec-pre-op spec))
+    (should (string-match-p "magit_dash_ci_fetch_artifacts" rendered))
+    (should (string-match-p "magit-dash" rendered))
+    (should (string-match-p "org/app" rendered))
+    (should (string-match-p "123" rendered))
+    (should (string-match-p "Do NOT read the entire log file into context" rendered))
+    (should (string-match-p "150-200 lines" rendered))))
 
 
 
