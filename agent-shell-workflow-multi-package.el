@@ -903,24 +903,21 @@ Reads `:multi-package-run-id' from CTX."
   :done)
 
 (agent-shell-workflow-define multi-package-commit
-  :doc "Create logical commit series across dirty repos in a multi-package run"
+  :doc "Direct the agent to commit dirty repos in a multi-package run via MCP"
   :category "Release"
   :args ((multi-package-run-id :prompt "Multi-package run ID: "))
-  :pre-op #'agent-shell-workflow-library--group-create-commit-pre-op
   :post-op #'agent-shell-workflow-multi-package--commit-post-op
   :together t
   :shell-reuse always
   :clear t
-  :template "Create a logical series of conventional commits (or a single commit when changes are cohesive) in each dirty repository below ({{commit-group-dirty-count}} dirty, {{commit-group-clean-count}} clean):
+  :template "Create a logical series of conventional commits (or a single commit when changes are cohesive) in each dirty repository for multi-package run `{{args.multi-package-run-id}}`.
 
-## Dirty Repositories (Status, Diff, Recent Commits):
-{{commit-group-report}}
-
-## Clean Repositories (skipped):
-{{commit-group-clean}}
+First, discover and call `magit_dash_git_context` on the `magit-dash` MCP service
+for the repositories in this run. It runs asynchronously off the main thread and
+returns `dirty`/`clean` splits with `branch`, `status`, `log`, and `diff_file` links.
 
 ## Guidelines:
-- Treat the supplied Git status, diff, and history as authoritative.
+- If `status` is `\"all-clean\"`, report that all repositories are clean and finish.
 - Work in each dirty repository explicitly (`git -C <path> ...`); leave clean repositories untouched.
 - Stage all changes per dirty repository and commit; do NOT push yet.
 - Use conventional commit style matching each repository's history.
@@ -930,24 +927,22 @@ Reads `:multi-package-run-id' from CTX."
   :buffer-display :background)
 
 (agent-shell-workflow-define multi-package-fix-ci
-  :doc "Repair failing CI runs in a multi-package release loop"
+  :doc "Direct the agent to repair failing CI runs in a multi-package release loop via MCP"
   :category "Release"
   :args ((multi-package-run-id :prompt "Multi-package run ID: ")
          (branch :prompt "Branch (optional): " :optional t))
-  :pre-op #'agent-shell-workflow-library--group-fix-ci-pre-op
   :post-op #'agent-shell-workflow-multi-package--fix-ci-post-op
   :together t
   :clear t
-  :template "Investigate and fix the failing CI runs across these repositories ({{ci-group-failed-count}} failing, {{ci-group-healthy-count}} passing).
+  :template "Investigate and fix the failing CI runs in multi-package run `{{args.multi-package-run-id}}` (branch `{{args.branch}}`).
 
-## Failing Repositories & Pre-Downloaded Artifacts:
-{{ci-group-report}}
-
-## Passing Repositories (skipped):
-{{ci-group-healthy}}
+For each failing repository, discover and call `magit_dash_ci_fetch_artifacts` on
+the `magit-dash` MCP service (with `repo`, optional `branch`, and `root`). It runs
+asynchronously off the main thread and returns `log_file`, `jobs_file`, `index_file`,
+`plan_file`, and `failing_jobs` (or `status: \"no-failing-run\"` for passing repos).
 
 ## Instructions:
-1. Inspect the failing logs in parallel and identify root causes.
+1. Fetch and inspect failing logs in parallel (search/tail; avoid loading full logs).
 2. Implement targeted fixes and verify locally with narrow tests or `elisp_validate`.
 3. Do NOT push yet; the release coordinator will review your diffs before pushing."
   :submit t

@@ -208,27 +208,21 @@ Otherwise, return the updated context."
         (funcall finish status diff log)))))
 
 (agent-shell-workflow-define create-commit
-  :doc "Commit all uncommitted changes in a single conventional commit"
+  :doc "Direct the agent to inspect git context via MCP and commit all changes"
   :category "Git"
   :args ((instructions :prompt "Additional instructions (optional): " :optional t))
-  :pre-op #'agent-shell-workflow-library--create-commit-pre-op
-  :template "Create one git commit containing all uncommitted changes:
+  :template "Create one git commit containing all uncommitted changes.
 
-## Working Tree Status:
-{{git-status}}
-
-## Current Diff:
-{{git-diff}}
-
-## Recent Commits (for style reference):
-{{recent-log}}
+First, discover and call `magit_dash_git_context` on the `magit-dash` MCP service
+with `root` matching this workspace checkout (optional `log_count: 5`). It runs
+asynchronously off the main thread and returns `dirty`, `clean`, `status`,
+`branch`, `log`, and a relative `diff_file` link (under `.agent/git-context/`).
 
 {{args.instructions}}
 
 ## Guidelines:
-- Treat the supplied Git status, diff, and history as authoritative; do not rerun
-  `git status`, `git diff`, or `git log` to check them.
-- The diff excludes untracked files; read their contents directly as needed.
+- If `status` is `\"all-clean\"`, stop and report that there is nothing to commit.
+- Inspect `diff_file` and read untracked files directly as needed.
 - Stage all changes, including untracked and already staged changes, and commit.
 - Use conventional commit style: `type(scope): imperative subject` (scope optional).
 - Include a short body when the motivation is not self-explanatory.
@@ -239,8 +233,8 @@ Otherwise, return the updated context."
               :id create-commit-series
               :doc "Organize uncommitted changes into a logical series of conventional commits"
               :template-replace
-              (("Create one git commit containing all uncommitted changes:"
-                . "Create a logical series of commits (or a single commit if changes are cohesive; inspect the changes and decide if a series or single commit is appropriate) containing all uncommitted changes:")))))
+              (("Create one git commit containing all uncommitted changes."
+                . "Create a logical series of commits (or a single commit if changes are cohesive; inspect the changes and decide if a series or single commit is appropriate) containing all uncommitted changes.")))))
 
 (defun agent-shell-workflow-library--format-group-commit-report (entries)
   "Format dirty repository ENTRIES into a combined Markdown report."
@@ -384,29 +378,26 @@ all repositories in parallel asynchronously."
          ctx (nreverse dirty-entries) (nreverse clean-entries))))))
 
 (agent-shell-workflow-define group-create-commit
-  :doc "Commit uncommitted changes across a repository group (one commit per repo)"
+  :doc "Direct the agent to inspect repo group git context via MCP and commit dirty repos"
   :category "Git"
   :args ((group :prompt "Repository group (optional): " :type symbol :optional t)
          (instructions :prompt "Additional instructions (optional): " :optional t))
-  :pre-op #'agent-shell-workflow-library--group-create-commit-pre-op
   :serial t
   :shell-reuse always
-  :template "Create one git commit in each dirty repository below ({{commit-group-dirty-count}} dirty, {{commit-group-clean-count}} clean):
+  :template "Create one git commit in each dirty repository in group `{{args.group}}`.
 
-## Dirty Repositories (Status, Diff, Recent Commits):
-{{commit-group-report}}
-
-## Clean Repositories (skipped):
-{{commit-group-clean}}
+First, discover and call `magit_dash_git_context` on the `magit-dash` MCP service
+with `repos` set to the repositories in this group (or `root` for the current
+checkout). It runs asynchronously off the main thread and returns `dirty` and
+`clean` arrays with per-repo `branch`, `status`, `log`, and `diff_file` links.
 
 {{args.instructions}}
 
 ## Guidelines:
-- Treat the supplied Git status, diff, and history as authoritative; do not rerun
-  `git status`, `git diff`, or `git log` to check them.
-- The diff excludes untracked files; read their contents directly as needed.
+- If `status` is `\"all-clean\"`, stop and report that all repositories are clean.
 - Work in each dirty repository explicitly (for example `git -C <path> ...`); leave
   clean repositories untouched.
+- Inspect each dirty repository's `diff_file` and read untracked files as needed.
 - Stage all changes per dirty repository, including untracked and already staged
   changes, and commit.
 - Use conventional commit style matching each repository's history:
@@ -421,8 +412,8 @@ all repositories in parallel asynchronously."
               :id group-create-commit-series
               :doc "Organize uncommitted changes across a repository group into commit series"
               :template-replace
-              (("Create one git commit in each dirty repository below"
-                . "Create a logical series of commits (or a single commit if a repository's changes are cohesive; inspect each repository's changes and decide) in each dirty repository below")))))
+              (("Create one git commit in each dirty repository in group"
+                . "Create a logical series of commits (or a single commit if a repository's changes are cohesive; inspect each repository's changes and decide) in each dirty repository in group")))))
 
 ;; Org task implementation
 

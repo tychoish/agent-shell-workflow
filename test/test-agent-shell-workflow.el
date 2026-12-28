@@ -799,10 +799,12 @@ match-data `replace-regexp-in-string' relies on for subsequent matches."
                 (should (string-match-p "PR #55 Comments: Support Foo" text))
                 (should (string-match-p "Review by @bob" text))
                 (should (string-match-p "Inline Comment by @carol on `widget\\.go`" text))))
-            ;; Rendered template directs agent to read files
-            (should (string-match-p "\\.agent/pr-comments/[^/]+/pr-55-comments\\.md" rendered))
-            (should (string-match-p "\\.agent/pr-comments/[^/]+/pr-55-comments\\.json" rendered))
-            (should (string-match-p "\\.agent/pr-comments/[^/]+/review-plan\\.md" rendered))
+            ;; Rendered template directs agent to MCP tool (no pre-op dump)
+            (should-not (agent-shell-workflow-spec-pre-op spec))
+            (should (string-match-p "magit_dash_pr_review_artifacts" rendered))
+            (should (string-match-p "comments_file" rendered))
+            (should (string-match-p "json_file" rendered))
+            (should (string-match-p "plan_file" rendered))
             (should (string-match-p "Do NOT read all raw comment data into context" rendered))
             (should (string-match-p "change-required" rendered))
             ;; Rendered template does NOT inline the entire comments dump
@@ -881,21 +883,21 @@ match-data `replace-regexp-in-string' relies on for subsequent matches."
                      diff)))))
 
 (ert-deftest agent-shell-workflow/library-commit-variants ()
-  "Single and series commit workflows share preflight and guidelines without duplicate registration."
+  "Single and series commit workflows use thin MCP directives without pre-op."
   (let* ((single (agent-shell-workflow-get 'create-commit))
          (series (agent-shell-workflow-get 'create-commit-series))
          (single-text (agent-shell-workflow-spec-template single))
          (series-text (agent-shell-workflow-spec-template series)))
-    (should (agent-shell-workflow-spec-pre-op single))
-    (should (agent-shell-workflow-spec-pre-op series))
+    (should-not (agent-shell-workflow-spec-pre-op single))
+    (should-not (agent-shell-workflow-spec-pre-op series))
     (should (string-match-p "Create one git commit" single-text))
     (should (string-match-p "logical series of commits" series-text))
-    (should (string-match-p "do not rerun" single-text))
-    (should (string-match-p "do not rerun" series-text))
+    (should (string-match-p "magit_dash_git_context" single-text))
+    (should (string-match-p "magit_dash_git_context" series-text))
     (should (string-match-p "untracked" single-text))
     (should (string-match-p "untracked" series-text))
-    (should (string-match-p "{{git-diff}}" single-text))
-    (should (string-match-p "{{git-diff}}" series-text))
+    (should (string-match-p "diff_file" single-text))
+    (should (string-match-p "diff_file" series-text))
     (dolist (text (list single-text series-text))
       (should (string-match-p "conventional commit" text))
       (should (string-match-p "Co-authored-by" text)))))
@@ -3854,14 +3856,16 @@ and prompt is enqueued for target shell."
                             (agent-shell-workflow-spec-template spec) ctx))
                  (art (car (plist-get ctx :ci-group-artifacts))))
             (should spec)
+            (should-not (agent-shell-workflow-spec-pre-op spec))
             (should (= (plist-get ctx :ci-group-failed-count) 1))
             (should (= (plist-get ctx :ci-group-healthy-count) 1))
             (should (file-exists-p (plist-get art :log-file)))
             (should (file-exists-p (plist-get art :jobs-file)))
             (should (file-exists-p (plist-get art :index-file)))
-            (should (string-match-p "tychoish/repo-a" rendered))
-            (should (string-match-p "test (31\\.1)" rendered))
-            (should (string-match-p "run-101-logs\\.txt" rendered))
+            (should (string-match-p "magit_dash_ci_fetch_artifacts" rendered))
+            (should (string-match-p "tychoish/repo-a" (plist-get ctx :ci-group-report)))
+            (should (string-match-p "test (31\\.1)" (plist-get ctx :ci-group-report)))
+            (should (string-match-p "run-101-logs\\.txt" (plist-get ctx :ci-group-report)))
             (should (string-match-p "tychoish/repo-b" (plist-get ctx :ci-group-healthy)))
             ;; Raw log body is not inlined into the prompt.
             (should-not (string-match-p "reference to free variable" rendered))))
@@ -3982,11 +3986,14 @@ and prompt is enqueued for target shell."
                                 (agent-shell-workflow-spec-template spec) ctx))
                  (rendered-series (agent-shell-workflow-render
                                    (agent-shell-workflow-spec-template series) ctx)))
+            (should-not (agent-shell-workflow-spec-pre-op spec))
             (should (= (plist-get ctx :commit-group-dirty-count) 1))
             (should (= (plist-get ctx :commit-group-clean-count) 1))
-            (should (string-match-p "repo-a" rendered-one))
-            (should (string-match-p "\\+change in a" rendered-one))
+            (should (string-match-p "repo-a" (plist-get ctx :commit-group-report)))
+            (should (string-match-p "\\+change in a" (plist-get ctx :commit-group-report)))
             (should (string-match-p "repo-b" (plist-get ctx :commit-group-clean)))
+            (should (string-match-p "magit_dash_git_context" rendered-one))
+            (should (string-match-p "magit_dash_git_context" rendered-series))
             (should (string-match-p "Create one git commit in each dirty repository" rendered-one))
             (should (string-match-p "logical series of commits" rendered-series))))
       (delete-directory tmp t))))
@@ -4068,7 +4075,10 @@ and prompt is enqueued for target shell."
 
 (ert-deftest agent-shell-workflow/dispatch-group-serial-chains-via-queue ()
   "Serial group dispatch queues per-repo shells, skips clean ones, and unblocks on done."
-  (let ((spec (agent-shell-workflow-get 'group-create-commit-series)))
+  (let ((spec (copy-sequence
+               (agent-shell-workflow-get 'group-create-commit-series))))
+    (setf (agent-shell-workflow-spec-pre-op spec)
+          #'agent-shell-workflow-library--group-create-commit-pre-op)
     (asw-test/with-repo-dirs (dir-a dir-clean dir-b)
       (asw-test/isolate
        (setf (map-elt agent-shell-workflow-registry 'group-create-commit-series) spec)
@@ -4294,6 +4304,32 @@ and prompt is enqueued for target shell."
       (should (seq-some (lambda (c) (equal (cddr c) '(:session-new :display :background)))
                         candidates))
       (should (seq-some (lambda (c) (eq (cddr c) :queue)) candidates)))))
+
+(ert-deftest agent-shell-workflow/diff-review-remediate-post-op-arity-and-tools ()
+  "Review workflows use MCP tools and post-op accepts the 3-arg signature."
+  (let ((remediate (agent-shell-workflow-get 'diff-review-remediate))
+        (draft (agent-shell-workflow-get 'review-draft-pass))
+        (mp-commit (agent-shell-workflow-get 'multi-package-commit))
+        (mp-ci (agent-shell-workflow-get 'multi-package-fix-ci)))
+    (should-not (agent-shell-workflow-spec-pre-op remediate))
+    (should-not (agent-shell-workflow-spec-pre-op draft))
+    (should-not (agent-shell-workflow-spec-pre-op mp-commit))
+    (should-not (agent-shell-workflow-spec-pre-op mp-ci))
+    (should (string-match-p "magit_dash_review_context"
+                            (agent-shell-workflow-spec-template remediate)))
+    (should (string-match-p "magit_dash_review_reply"
+                            (agent-shell-workflow-spec-template remediate)))
+    (should-not (string-match-p "emacsclient"
+                                (agent-shell-workflow-spec-template remediate)))
+    (should (string-match-p "magit_dash_review_context"
+                            (agent-shell-workflow-spec-template draft)))
+    (should (string-match-p "magit_dash_git_context"
+                            (agent-shell-workflow-spec-template mp-commit)))
+    (should (string-match-p "magit_dash_ci_fetch_artifacts"
+                            (agent-shell-workflow-spec-template mp-ci)))
+    (should (eq :done
+                (agent-shell-workflow-library--diff-review-remediate-post-op
+                 nil '(:args (:review-file "/nonexistent/review.json")) "ok")))))
 
 (provide 'test-agent-shell-workflow)
 

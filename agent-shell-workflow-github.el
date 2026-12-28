@@ -812,26 +812,27 @@ non-nil, fetches all repositories in parallel asynchronously."
          ctx metas (nreverse artifacts) (nreverse healthy-metas) date)))))
 
 (agent-shell-workflow-define group-fix-ci
-  :doc "Download failing CI artifacts across a repository group and fix in one session"
+  :doc "Direct the agent to fetch failing CI artifacts via MCP across a repo group"
   :category "CI/CD"
   :args ((group :prompt "Repository group (optional): " :type symbol :optional t)
          (branch :prompt "Branch (optional): " :optional t))
-  :pre-op #'agent-shell-workflow-library--group-fix-ci-pre-op
-  :template "Investigate and fix the failing CI runs across this repository group ({{ci-group-failed-count}} failing, {{ci-group-healthy-count}} passing).
+  :template "Investigate and fix the failing CI runs across repository group `{{args.group}}` (branch `{{args.branch}}`).
 
-## Failing Repositories & Pre-Downloaded Artifacts:
-{{ci-group-report}}
+For each repository in the group, discover and call `magit_dash_ci_fetch_artifacts`
+on the `magit-dash` MCP service (passing `repo`, optional `branch`, and `root`).
+It runs asynchronously off the main thread and returns `log_file`, `jobs_file`,
+`index_file`, `plan_file`, and `failing_jobs` (or `status: \"no-failing-run\"` for
+passing repos).
 
-## Passing Repositories (skipped):
-{{ci-group-healthy}}
-
-Do NOT read entire log files into context and do NOT re-run `gh run list` or `gh run view` — artifacts are already downloaded above. Inspect all failing logs in parallel using search or tail inspection (failures typically appear in the last 150-200 lines).
+Do NOT read entire log files into context. Inspect failing logs in parallel using
+search or tail inspection (failures typically appear in the last 150-200 lines).
 
 ## Instructions:
-1. Inspect all failing logs in parallel (search `Error:`, `FAILED`, `FAIL`, panics, or lint failures) and note any shared root causes across repositories.
-2. Write a unified fix plan to `{{ci-group-plan-file}}` (per-repo root cause, action items, verification).
-3. Present the fix plan to the user and ask confirmation before modifying source files.
-4. Implement targeted fixes across the failing repositories and verify each with narrow tests or `elisp_validate`."
+1. Call `magit_dash_ci_fetch_artifacts` across the group and skip passing repos.
+2. Analyze failures across failing repos and note any shared root causes.
+3. Write a unified fix plan (per-repo root cause, action items, verification).
+4. Present the fix plan to the user and ask confirmation before modifying source files.
+5. Implement targeted fixes across the failing repositories and verify each with narrow tests or `elisp_validate`."
   :submit t
   :target :session-reuse
   :buffer-display :background
@@ -1000,27 +1001,26 @@ When CALLBACK is given, executes asynchronously."
         (funcall finish view-json-raw api-json-raw raw-comments)))))
 
 (agent-shell-workflow-define pr-review-patch
-  :doc "Fetch PR review comments to local filesystem and draft remediation patch"
+  :doc "Direct the agent to fetch PR review comments via MCP and draft a remediation patch"
   :category "Code Review"
   :args ((pr-number :prompt "PR number: " :type integer :optional t)
          (repo :prompt "Repository: " :optional t))
-  :pre-op #'agent-shell-workflow-library--pr-review-pre-op
   :template "Address the review comments on PR #{{args.pr-number}} in {{args.repo}}.
 
-## PR Summary:
-{{pr-summary}}
+First, discover and call `magit_dash_pr_review_artifacts` on the `magit-dash` MCP
+service with `repo`, `pr_number`, and `root` matching this workspace checkout. It
+runs asynchronously off the main thread and returns `summary`, `comments_file`,
+`json_file`, and `plan_file`.
 
-## Review Comments:
-- Markdown summary: `{{pr-comments-file}}`
-- Structured JSON: `{{pr-comments-json-file}}`
-
-Do NOT read all raw comment data into context at once. Review comments in `{{pr-comments-file}}` using search or file viewing.
+Do NOT read all raw comment data into context at once. Inspect `comments_file`
+using search or file viewing.
 
 ## Instructions:
-1. Categorize comments in `{{pr-comments-file}}` (change-required, question, nit, praise, discussion, resolved).
-2. Write review plan to `{{pr-plan-file}}` (proposed changes, reviewer replies, user questions).
-3. Present summary counts and discussion items to user for confirmation.
-4. Apply confirmed changes and verify tests pass."
+1. Call `magit_dash_pr_review_artifacts` (or `magit_dash_pr_threads` for a quick thread summary).
+2. Categorize comments in `comments_file` (change-required, question, nit, praise, discussion, resolved).
+3. Write a review plan to `plan_file` (proposed changes, reviewer replies, user questions).
+4. Present summary counts and discussion items to the user for confirmation.
+5. Apply confirmed changes and verify tests pass."
   :submit t
   :target :session-reuse)
 
@@ -1188,34 +1188,35 @@ CALLBACK, when non-nil, receives the updated context instead of returning it."
           (funcall callback updated-ctx)
         updated-ctx))))
 
-(defun agent-shell-workflow-library--diff-review-remediate-post-op (ctx)
-  "Refresh any open diff-review buffer visiting `:review-json-file' in CTX."
-  (when-let* ((rf (plist-get ctx :review-json-file))
+(defun agent-shell-workflow-library--diff-review-remediate-post-op (_buf ctx _resp)
+  "Refresh any open diff-review buffer visiting the review JSON in CTX.
+Accepts the standard 3-argument workflow `:post-op' signature."
+  (when-let* ((rf (or (plist-get ctx :review-json-file)
+                      (plist-get (plist-get ctx :args) :review-file)))
               (buf (find-buffer-visiting rf)))
     (with-current-buffer buf
       (if (fboundp 'diff-review-refresh)
           (diff-review-refresh)
         (revert-buffer t t t))))
-  ctx)
+  :done)
 
 (agent-shell-workflow-define diff-review-remediate
-  :doc "Send unresolved diff-review findings and hunks to agent-shell for remediation"
+  :doc "Direct the agent to remediate unresolved diff-review findings via MCP tools"
   :category "Code Review"
   :args ((review-file :prompt "Review JSON file: " :optional t))
-  :pre-op #'agent-shell-workflow-library--diff-review-remediate-pre-op
   :post-op #'agent-shell-workflow-library--diff-review-remediate-post-op
-  :template "Remediate the {{findings-count}} unresolved code review finding(s) in `{{worktree}}`.
+  :template "Remediate the unresolved diff-review findings for `{{args.review-file}}`.
 
-## Review Artifacts:
-- Findings & diff hunks: `{{findings-file}}`
-- Live review JSON store: `{{review-json-file}}`
+First, discover and call `magit_dash_review_context` on the `magit-dash` MCP service
+with `review_file` and `mode: \"findings\"`. It runs asynchronously off the main
+thread and returns `worktree`, `findings_count`, and `findings_file`.
 
 ## Instructions:
-1. Read `{{findings-file}}` and inspect each unresolved finding and its diff context.
-2. Apply the necessary code fixes and/or regression tests directly in `{{worktree}}`.
+1. Read `findings_file` and inspect each unresolved finding and its diff context.
+2. Apply the necessary code fixes and/or regression tests directly in `worktree`.
 3. Run the relevant unit tests to verify every fix passes cleanly.
-4. For each addressed finding (`<comment-id>`), append a concise reply to `{{review-json-file}}` via:
-   `emacsclient --eval '(magit-dash-review-append-reply \"{{review-json-file}}\" \"<comment-id>\" \"agent-shell\" \"<summary of fix>\")'`"
+4. For each addressed finding, call `magit_dash_review_reply` on the `magit-dash`
+   MCP service with `review_file`, `comment_id`, `body`, and `author: \"agent-shell\"`."
   :submit t
   :target :session-reuse)
 
@@ -1275,23 +1276,23 @@ CALLBACK, when non-nil, receives the updated context instead of returning it."
       updated-ctx)))
 
 (agent-shell-workflow-define review-draft-pass
-  :doc "Run an autonomous agent code critique pass and stage draft findings"
+  :doc "Direct the agent to run an autonomous code critique pass via MCP tools"
   :category "Code Review"
   :args ((review-file :prompt "Review JSON file: " :optional t)
          (focus :prompt "Review focus: " :optional t))
-  :pre-op #'agent-shell-workflow-library--review-draft-pass-pre-op
   :post-op #'agent-shell-workflow-library--diff-review-remediate-post-op
-  :template "Perform an adversarial code review pass on `{{worktree}}` ({{base}} -> {{head}}).
+  :template "Perform an adversarial code review pass on `{{args.review-file}}`.
 
-## Review Context:
-- Unified diff artifact: `{{diff-file}}`
-- Target review JSON store: `{{review-json-file}}`
-- Focus areas: {{focus}}
+First, discover and call `magit_dash_review_context` on the `magit-dash` MCP service
+with `review_file` and `mode: \"draft\"`. It runs asynchronously off the main thread
+and returns `worktree`, `base`, `head`, and `diff_file`.
+
+Focus areas: {{args.focus}}
 
 ## Instructions:
-1. Inspect the changes in `{{diff-file}}` and read surrounding source files in `{{worktree}}`.
+1. Inspect `diff_file` and read surrounding source files in `worktree`.
 2. Identify high-signal defects, concurrency/state hazards, API contract violations, or missing test coverage.
-3. Stage your findings into a `code-review` `hitl-plan` (with operation `draft-finding` or `record-finding` targeting `:review-file \"{{review-json-file}}\"`) so the human reviewer can triage them in `hitl-plan-ui` and `diff-review`."
+3. Stage your findings into a `code-review` `hitl-plan` (with operation `draft-finding` or `record-finding` targeting `review_file`) so the human reviewer can triage them in `hitl-plan-ui` and `diff-review`."
   :submit t
   :target :session-reuse)
 
