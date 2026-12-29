@@ -816,9 +816,11 @@ non-nil, fetches all repositories in parallel asynchronously."
   :category "CI/CD"
   :args ((group :prompt "Repository group (optional): " :type symbol :optional t)
          (branch :prompt "Branch (optional): " :optional t))
-  :template "Investigate and fix the failing CI runs across repository group `{{args.group}}` (branch `{{args.branch}}`).
+  :template "Investigate and fix the failing CI runs across these repositories (branch `{{args.branch}}`):
 
-For each repository in the group, discover and call `magit_dash_ci_fetch_artifacts`
+{{repos}}
+
+For each repository listed above, discover and call `magit_dash_ci_fetch_artifacts`
 on the `magit-dash` MCP service (passing `repo`, optional `branch`, and `root`).
 It runs asynchronously off the main thread and returns `log_file`, `jobs_file`,
 `index_file`, `plan_file`, and `failing_jobs` (or `status: \"no-failing-run\"` for
@@ -848,8 +850,9 @@ Optional BRANCH overrides per-repository branch detection."
   (let* ((group-sym (or (if (stringp group) (intern group) group)
                         (agent-shell-workflow-read-repo-group
                          "Select repository group for fix-ci: ")))
-         (args (when (and (stringp branch) (not (string-empty-p branch)))
-                 (list :branch branch))))
+         (args (append (list :group group-sym)
+                       (when (and (stringp branch) (not (string-empty-p branch)))
+                         (list :branch branch)))))
     (agent-shell-workflow-dispatch-group
      'group-fix-ci group-sym :together t :args args)))
 

@@ -756,6 +756,9 @@ CTX is a plist; {{args.KEY}} looks inside the :args sub-plist, any other
 (define-error 'agent-shell-workflow-skip
   "Workflow turn skipped by pre-op" 'user-error)
 
+(define-error 'agent-shell-workflow-cancel
+  "Workflow cancelled by user" 'user-error)
+
 (defun agent-shell-workflow-skip (&optional reason)
   "Abort the current workflow turn cleanly from within a pre-op.
 Signals `agent-shell-workflow-skip' carrying REASON.  The dispatcher
@@ -1257,7 +1260,8 @@ If declined, signals `user-error'.  EXACT requires shells to match DIR."
           (if (y-or-n-p (format "No agent-shell open for %s. Create one? " dir-name))
               (let ((cfg (and providers (agent-shell-workflow--resolve-provider-config providers))))
                 (setq res-buf (agent-shell-workflow--call-create-shell effective-dir cfg display)))
-            (user-error "Aborted: no agent-shell available for %s" dir-name)))
+            (signal 'agent-shell-workflow-cancel
+                    (list (format "Aborted: no agent-shell available for %s" dir-name)))))
          ((= (length buffers) 1)
           (let ((buf (car buffers)))
             (if (y-or-n-p (format "Reuse open agent-shell %s for %s? "
@@ -1267,7 +1271,8 @@ If declined, signals `user-error'.  EXACT requires shells to match DIR."
               (if (y-or-n-p (format "Create a new agent-shell for %s? " dir-name))
                   (let ((cfg (and providers (agent-shell-workflow--resolve-provider-config providers))))
                     (setq res-buf (agent-shell-workflow--call-create-shell effective-dir cfg display)))
-                (user-error "Aborted: cancelled shell selection")))))
+                (signal 'agent-shell-workflow-cancel
+                        (list "Aborted: cancelled shell selection"))))))
          (t
           (let* ((new-option "[New agent-shell]")
                  (choices (cons new-option (mapcar #'buffer-name buffers)))
@@ -1707,6 +1712,128 @@ or extracts buffer substring directly."
         (with-current-buffer shell-buffer
           (buffer-substring-no-properties (max (point-min) start) (point-max)))))))
 
+(defun agent-shell-workflow--select-new-shell-config (providers)
+  "Resolve an agent config for creating a new shell using PROVIDERS."
+  (if providers
+      (agent-shell-workflow--resolve-provider-config providers)
+    (when (and (fboundp 'agent-shell-select-config)
+               (or (not noninteractive)
+                   (bound-and-true-p agent-shell-workflow-test-mode)))
+      (agent-shell-select-config :prompt "Start agent for workflow: "))))
+
+(cl-defun agent-shell-workflow--resolve-target-plan
+    (initial-target shell-directory resource-dir
+                    &key shell-reuse providers submit display default-config (check-busy t))
+  "Resolve target selection and upfront options for SHELL-DIRECTORY.
+Signals `agent-shell-workflow-cancel' when the user aborts shell selection.
+When CHECK-BUSY is non-nil, prompts upfront if a selected buffer is busy.
+Returns a plist with `:target', `:shell-buffer', `:config', `:busy-action',
+`:deps', and `:display'."
+  (let ((cur-target initial-target)
+        (effective-display display)
+        (chosen-config nil)
+        (chosen-deps nil)
+        (shell-buffer nil)
+        (busy-action nil)
+        (done nil))
+    (while (not done)
+      (cond
+       ((eq cur-target :queue-dep)
+        (let ((pair (when (fboundp 'agent-shell-queue-find-item)
+                      (agent-shell-queue-find-item "Depends on item (success): "))))
+          (when pair
+            (setq chosen-deps
+                  (list (list :id (agent-shell-queue-item-id (cdr pair))
+                              :on :success))))
+          (setq cur-target :queue
+                done t)))
+       ((or (memq cur-target '(:session-reuse-always :always-reuse :session-reuse-or-new :reuse-always))
+            (and (memq cur-target '(:session-reuse :reuse))
+                 (memq shell-reuse '(always :always t))))
+        (let ((buffers (agent-shell-workflow--shell-buffers shell-directory resource-dir)))
+          (if buffers
+              (setq cur-target (or (agent-shell-workflow--match-buffer-provider buffers providers)
+                                   (car buffers)))
+            (setq cur-target :session-new))))
+       ((memq cur-target '(:session-reuse :reuse))
+        (cond
+         ((memq shell-reuse '(new :new))
+          (setq cur-target :session-new))
+         ((and noninteractive (not (bound-and-true-p agent-shell-workflow-test-acr)))
+          (let* ((buffers (agent-shell-workflow--shell-buffers shell-directory resource-dir))
+                 (dir-name (file-name-nondirectory (directory-file-name shell-directory))))
+            (cond
+             ((null buffers)
+              (if (y-or-n-p (format "No agent-shell open for %s. Create one? " dir-name))
+                  (setq cur-target :session-new
+                        chosen-config (or default-config
+                                          (agent-shell-workflow--select-new-shell-config providers)))
+                (signal 'agent-shell-workflow-cancel
+                        (list (format "Aborted: no agent-shell available for %s" dir-name)))))
+             ((= (length buffers) 1)
+              (let ((buf (car buffers)))
+                (if (y-or-n-p (format "Reuse open agent-shell %s for %s? "
+                                      (buffer-name buf) dir-name))
+                    (setq cur-target buf)
+                  (if (y-or-n-p (format "Create a new agent-shell for %s? " dir-name))
+                      (setq cur-target :session-new
+                            chosen-config (or default-config
+                                              (agent-shell-workflow--select-new-shell-config providers)))
+                    (signal 'agent-shell-workflow-cancel
+                            (list "Aborted: cancelled shell selection"))))))
+             (t
+              (let* ((new-option "[New agent-shell]")
+                     (choices (cons new-option (mapcar #'buffer-name buffers)))
+                     (choice (completing-read (format "Select agent-shell for %s: " dir-name)
+                                              choices nil t nil nil
+                                              (buffer-name (car buffers)))))
+                (if (string-equal choice new-option)
+                    (setq cur-target :session-new
+                          chosen-config (or default-config
+                                            (agent-shell-workflow--select-new-shell-config providers)))
+                  (setq cur-target (get-buffer choice))))))))
+         (t
+          (setq cur-target (agent-shell-workflow--pick-dispatch-target shell-directory)))))
+       ((and (consp cur-target) (eq (car cur-target) :session-new))
+        (let ((tail (cdr cur-target)))
+          (if (and (listp tail) (plist-member tail :display))
+              (setq effective-display (plist-get tail :display))
+            (setq chosen-config (or tail chosen-config))))
+        (setq cur-target :session-new
+              done t))
+       ((memq cur-target '(:session-new :new))
+        (when (null chosen-config)
+          (setq chosen-config
+                (or default-config
+                    (agent-shell-workflow--select-new-shell-config providers))))
+        (setq done t))
+       ((or (bufferp cur-target) (stringp cur-target))
+        (let ((b (if (stringp cur-target) (get-buffer cur-target) cur-target)))
+          (agent-shell-workflow--validate-shell-directory b resource-dir)
+          (if (and check-busy submit (bufferp b) (buffer-live-p b))
+              (let ((b-action (agent-shell-workflow--resolve-busy-action-upfront b submit)))
+                (if (eq b-action 'select)
+                    (if (or (not noninteractive) (bound-and-true-p agent-shell-workflow-test-acr))
+                        (setq cur-target (agent-shell-workflow--pick-dispatch-target shell-directory))
+                      (setq cur-target :session-new)
+                      (when (null chosen-config)
+                        (setq chosen-config
+                              (or default-config
+                                  (agent-shell-workflow--select-new-shell-config providers)))))
+                  (setq shell-buffer b
+                        busy-action b-action
+                        done t)))
+            (setq shell-buffer b
+                  done t))))
+       (t
+        (setq done t))))
+    (list :target cur-target
+          :shell-buffer shell-buffer
+          :config chosen-config
+          :busy-action busy-action
+          :deps chosen-deps
+          :display effective-display)))
+
 ;;;###autoload
 (cl-defun agent-shell-workflow-dispatch (id &key args target submit context-dir repos
                                             shell-dir workspace manifest
@@ -1806,118 +1933,19 @@ a `display-buffer' action alist, or a function."
                (resolved-target initial-target)
                busy-action)
         ;; 1. Resolve target shell and upfront busy handling before preflight
-        (let ((cur-target initial-target)
-              (done nil))
-          (while (not done)
-            (cond
-             ((eq cur-target :queue-dep)
-              (let ((pair (when (fboundp 'agent-shell-queue-find-item)
-                            (agent-shell-queue-find-item "Depends on item (success): "))))
-                (when pair
-                  (setq chosen-deps
-                        (list (list :id (agent-shell-queue-item-id (cdr pair))
-                                    :on :success))))
-                (setq cur-target :queue
-                      done t)))
-             ((or (memq cur-target '(:session-reuse-always :always-reuse :session-reuse-or-new :reuse-always))
-                  (and (memq cur-target '(:session-reuse :reuse))
-                       (memq effective-shell-reuse '(always :always t))))
-              (let* ((buffers (agent-shell-workflow--shell-buffers shell-directory resource-dir)))
-                (if buffers
-                    (setq cur-target (or (agent-shell-workflow--match-buffer-provider buffers effective-providers)
-                                         (car buffers)))
-                  (setq cur-target :session-new))))
-             ((memq cur-target '(:session-reuse :reuse))
-              (cond
-               ((memq effective-shell-reuse '(new :new))
-                (setq cur-target :session-new))
-               ((and noninteractive (not (bound-and-true-p agent-shell-workflow-test-acr)))
-                (let* ((buffers (agent-shell-workflow--shell-buffers shell-directory resource-dir))
-                       (dir-name (file-name-nondirectory (directory-file-name shell-directory))))
-                  (cond
-                   ((null buffers)
-                    (if (y-or-n-p (format "No agent-shell open for %s. Create one? " dir-name))
-                        (progn
-                          (setq cur-target :session-new)
-                          (setq chosen-config
-                                (if effective-providers
-                                    (agent-shell-workflow--resolve-provider-config effective-providers)
-                                  (when (and (fboundp 'agent-shell-select-config)
-                                             (or (not noninteractive) (bound-and-true-p agent-shell-workflow-test-mode)))
-                                    (agent-shell-select-config :prompt "Start agent for workflow: ")))))
-                      (user-error "Aborted: no agent-shell available for %s" dir-name)))
-                   ((= (length buffers) 1)
-                    (let ((buf (car buffers)))
-                      (if (y-or-n-p (format "Reuse open agent-shell %s for %s? "
-                                            (buffer-name buf) dir-name))
-                          (setq cur-target buf)
-                        (if (y-or-n-p (format "Create a new agent-shell for %s? " dir-name))
-                            (progn
-                              (setq cur-target :session-new)
-                              (setq chosen-config
-                                    (if effective-providers
-                                        (agent-shell-workflow--resolve-provider-config effective-providers)
-                                      (when (and (fboundp 'agent-shell-select-config)
-                                                 (or (not noninteractive) (bound-and-true-p agent-shell-workflow-test-mode)))
-                                        (agent-shell-select-config :prompt "Start agent for workflow: ")))))
-                          (user-error "Aborted: cancelled shell selection")))))
-                   (t
-                    (let* ((new-option "[New agent-shell]")
-                           (choices (cons new-option (mapcar #'buffer-name buffers)))
-                           (choice (completing-read (format "Select agent-shell for %s: " dir-name)
-                                                    choices nil t nil nil
-                                                    (buffer-name (car buffers)))))
-                      (if (string-equal choice new-option)
-                          (progn
-                            (setq cur-target :session-new)
-                            (setq chosen-config
-                                  (if effective-providers
-                                      (agent-shell-workflow--resolve-provider-config effective-providers)
-                                    (when (fboundp 'agent-shell-select-config)
-                                      (agent-shell-select-config :prompt "Start agent for workflow: ")))))
-                        (setq cur-target (get-buffer choice))))))))
-               (t
-                (setq cur-target (agent-shell-workflow--pick-dispatch-target shell-directory)))))
-             ((and (consp cur-target) (eq (car cur-target) :session-new))
-              (let ((tail (cdr cur-target)))
-                (if (and (listp tail) (plist-member tail :display))
-                    (setq effective-display (plist-get tail :display))
-                  (setq chosen-config (or tail chosen-config))))
-              (setq cur-target :session-new
-                    done t))
-             ((memq cur-target '(:session-new :new))
-              (when (null chosen-config)
-                (setq chosen-config
-                      (if effective-providers
-                          (agent-shell-workflow--resolve-provider-config effective-providers)
-                        (when (and (fboundp 'agent-shell-select-config)
-                                   (or (not noninteractive) (bound-and-true-p agent-shell-workflow-test-mode)))
-                          (agent-shell-select-config :prompt "Start agent for workflow: ")))))
-              (setq done t))
-             ((or (bufferp cur-target) (stringp cur-target))
-              (let ((b (if (stringp cur-target) (get-buffer cur-target) cur-target)))
-                (agent-shell-workflow--validate-shell-directory b resource-dir)
-                (if (and effective-submit (bufferp b) (buffer-live-p b))
-                    (let ((b-action (agent-shell-workflow--resolve-busy-action-upfront b effective-submit)))
-                      (if (eq b-action 'select)
-                          (if (or (not noninteractive) (bound-and-true-p agent-shell-workflow-test-acr))
-                              (setq cur-target (agent-shell-workflow--pick-dispatch-target shell-directory))
-                            (setq cur-target :session-new)
-                            (when (null chosen-config)
-                              (setq chosen-config
-                                    (if effective-providers
-                                        (agent-shell-workflow--resolve-provider-config effective-providers)
-                                      (when (and (fboundp 'agent-shell-select-config)
-                                                 (or (not noninteractive) (bound-and-true-p agent-shell-workflow-test-mode)))
-                                        (agent-shell-select-config :prompt "Start agent for workflow: "))))))
-                        (setq shell-buffer b
-                              busy-action b-action
-                              done t)))
-                  (setq shell-buffer b
-                        done t))))
-             (t
-              (setq done t))))
-          (setq resolved-target cur-target))
+        (let* ((plan (agent-shell-workflow--resolve-target-plan
+                      initial-target shell-directory resource-dir
+                      :shell-reuse effective-shell-reuse
+                      :providers effective-providers
+                      :submit effective-submit
+                      :display effective-display
+                      :check-busy t)))
+          (setq resolved-target (plist-get plan :target)
+                shell-buffer (plist-get plan :shell-buffer)
+                chosen-config (plist-get plan :config)
+                busy-action (plist-get plan :busy-action)
+                chosen-deps (plist-get plan :deps)
+                effective-display (plist-get plan :display)))
 
         ;; 2. Additional preflight clarifications and argument collection
         (let ((collected-args (agent-shell-workflow--collect-args spec args)))
@@ -2013,54 +2041,108 @@ Signals `user-error' if GROUP cannot be resolved."
    (t
     (user-error "Unknown or invalid repository group: %S" group))))
 
+(defun agent-shell-workflow--resolve-serial-plans
+    (repos raw-target shell-reuse providers submit group-display)
+  "Resolve per-repo target plans upfront for serial dispatch over REPOS.
+Honors RAW-TARGET, SHELL-REUSE, PROVIDERS, SUBMIT, and GROUP-DISPLAY.
+Shares the chosen provider config across repos that create a new shell.
+Signals `agent-shell-workflow-cancel' before any side effects if aborted."
+  (let ((shared-config (when providers
+                         (agent-shell-workflow--resolve-provider-config providers)))
+        (shown nil)
+        (plans nil))
+    (dolist (dir repos (nreverse plans))
+      (let* ((repo-display (cond
+                            ((eq group-display :background) :background)
+                            (shown :background)
+                            ((eq group-display :foreground) :display)
+                            (t group-display)))
+             (initial-target (agent-shell-workflow--resolve-target raw-target dir))
+             (plan (agent-shell-workflow--resolve-target-plan
+                    initial-target dir nil
+                    :shell-reuse shell-reuse
+                    :providers providers
+                    :submit submit
+                    :display repo-display
+                    :default-config shared-config
+                    :check-busy nil))
+             (effective-display (or (plist-get plan :display) repo-display)))
+        (when (and (null shared-config) (plist-get plan :config))
+          (setq shared-config (plist-get plan :config)))
+        (setq shown (or shown (not (eq effective-display :background))))
+        (push (cons dir (plist-put (copy-sequence plan) :display effective-display))
+              plans)))))
+
 (defun agent-shell-workflow--dispatch-group-serial (id spec repos keys group-display)
   "Dispatch workflow ID serially across REPOS using durable ASQ dependencies.
-Each repository runs in its own shell buffer, chained via `:dependencies'
-so the next repository starts only after the previous item completes."
+Resolves targets upfront (mirroring `agent-shell-workflow-dispatch') so
+cancellation aborts cleanly before collecting arguments, creating shells, or
+enqueuing items.  Each repository runs in its own shell buffer, chained via
+`:dependencies' so the next repository starts only after the previous item
+completes."
   (unless (and (or (fboundp 'agent-shell-queue-enqueue-with-spec)
                    (fboundp 'agent-shell-queue--enqueue-args))
                (fboundp 'agent-shell-queue-item-id))
     (user-error "Serial group dispatch requires `agent-shell-queue'"))
-  (let* ((collected-args (agent-shell-workflow--collect-args spec (plist-get keys :args)))
+  (let* ((raw-target (agent-shell-workflow--normalize-target
+                      (or (plist-get keys :target)
+                          (and spec (agent-shell-workflow-spec-target spec))
+                          :session-reuse)))
+         (effective-shell-reuse
+          (agent-shell-workflow--normalize-shell-reuse
+           (or (plist-get keys :shell-reuse)
+               (and spec (agent-shell-workflow-spec-shell-reuse spec)))))
          (effective-submit (if (plist-member keys :submit)
                                (plist-get keys :submit)
                              (or (agent-shell-workflow-spec-submit spec) t)))
          (effective-providers (or (plist-get keys :new-shell-providers)
                                   (plist-get keys :providers)
                                   (agent-shell-workflow-spec-new-shell-providers spec)))
-         (shared-config (when effective-providers
-                          (agent-shell-workflow--resolve-provider-config effective-providers)))
+         ;; 1. Resolve all target shells upfront so cancellation has no side effects.
+         (plans (agent-shell-workflow--resolve-serial-plans
+                 repos raw-target effective-shell-reuse
+                 effective-providers effective-submit group-display))
+         ;; 2. Collect shared workflow arguments once.
+         (collected-args (agent-shell-workflow--collect-args spec (plist-get keys :args)))
          (prev-item-id nil)
-         (shown nil)
          (results nil))
     (cl-labels
-        ((resolve-shell-for-dir (dir repo-display)
-           (let ((bufs (agent-shell-workflow--shell-buffers dir nil)))
-             (or (agent-shell-workflow--match-buffer-provider bufs effective-providers)
-                 (car bufs)
-                 (progn
-                   (when (and (null shared-config)
-                              (or (not noninteractive)
-                                  (bound-and-true-p agent-shell-workflow-test-mode))
-                              (fboundp 'agent-shell-select-config))
-                     (setq shared-config
-                           (agent-shell-select-config :prompt "Start agent for workflow: ")))
-                   (agent-shell-workflow--call-create-shell dir shared-config repo-display)))))
+        ((materialize-shell (dir plan deps)
+           (let* ((target (plist-get plan :target))
+                  (display (plist-get plan :display))
+                  (shell-buf (plist-get plan :shell-buffer)))
+             (cond
+              ((eq target :session-new)
+               (agent-shell-workflow--call-create-shell
+                dir (plist-get plan :config) display))
+              ((and (eq target :queue) (null shell-buf))
+               (let ((bufs (agent-shell-workflow--shell-buffers dir nil)))
+                 (or (agent-shell-workflow--match-buffer-provider bufs effective-providers)
+                     (car bufs)
+                     (agent-shell-workflow--call-create-shell
+                      dir (plist-get plan :config) :background))))
+              (t
+               (when (and (buffer-live-p shell-buf)
+                          (null deps)
+                          (agent-shell-workflow-spec-clear spec)
+                          (not (agent-shell-workflow--fresh-shell-p shell-buf))
+                          (not (agent-shell-workflow--buffer-busy-p shell-buf)))
+                 (agent-shell-workflow--maybe-clear-reused-buffer shell-buf spec))
+               shell-buf))))
          (step (remaining)
            (when remaining
-             (let* ((dir (car remaining))
+             (let* ((entry (car remaining))
+                    (dir (car entry))
+                    (plan (cdr entry))
                     (rest (cdr remaining))
                     (canon-dir (agent-shell-workflow--canonicalize-dir dir))
-                    (repo-display (cond
-                                   ((eq group-display :background) :background)
-                                   (shown :background)
-                                   ((eq group-display :foreground) :display)
-                                   (t group-display)))
+                    (repo-display (plist-get plan :display))
                     (initial-ctx (list :args collected-args
                                        :submit effective-submit
                                        :context-dir dir
                                        :repos (list canon-dir)
                                        :buffer-display repo-display
+                                       :shell-reuse effective-shell-reuse
                                        :new-shell-providers effective-providers))
                     (default-directory dir)
                     (advanced nil))
@@ -2080,12 +2162,14 @@ so the next repository starts only after the previous item completes."
                             (let* ((merged-ctx (agent-shell-workflow--merge-ctx initial-ctx updated-ctx))
                                    (effective-dir (or (plist-get merged-ctx :context-dir) dir))
                                    (default-directory effective-dir)
-                                   (shell-buf (resolve-shell-for-dir effective-dir repo-display))
+                                   (deps (append (plist-get plan :deps)
+                                                 (when prev-item-id
+                                                   (list (list :id prev-item-id :on :success)))))
+                                   ;; 3. Create or clear shell only after pre-op succeeds.
+                                   (shell-buf (materialize-shell effective-dir plan deps))
                                    (rendered (agent-shell-workflow-render
                                               (agent-shell-workflow-spec-template spec)
                                               merged-ctx))
-                                   (deps (when prev-item-id
-                                           (list (list :id prev-item-id :on :success))))
                                    (shell-spec (list :strategy 'reuse
                                                      :dir effective-dir
                                                      :providers effective-providers
@@ -2105,9 +2189,10 @@ so the next repository starts only after the previous item completes."
                                                  (ignore-errors (agent-shell-queue-item-id item)))))
                               (when item-id
                                 (setq prev-item-id item-id))
-                              (setq shown (or shown (not (eq repo-display :background))))
                               (push (cons dir (or item-id t)) results)
                               (advance-once))
+                          (agent-shell-workflow-cancel
+                           (signal (car inner-err) (cdr inner-err)))
                           (error
                            (message "Workflow `%s' failed for %s: %s"
                                     id dir (error-message-string inner-err))
@@ -2116,12 +2201,14 @@ so the next repository starts only after the previous item completes."
                       (lambda (_reason)
                         (push (cons dir nil) results)
                         (advance-once)))
+                   (agent-shell-workflow-cancel
+                    (signal (car err) (cdr err)))
                    (error
                     (message "Workflow `%s' failed for %s: %s"
                              id dir (error-message-string err))
                     (push (cons dir nil) results)
                     (advance-once))))))))
-      (step repos))
+      (step plans))
     (nreverse results)))
 
 (cl-defun agent-shell-workflow-dispatch-group (id group &rest keys)
@@ -2166,7 +2253,17 @@ repository in `:together' mode."
            (and spec (agent-shell-workflow-spec-buffer-display spec))))
          (shown nil)
          results)
+    (when (symbolp group)
+      (let ((cur-args (plist-get keys :args)))
+        (when (and (not (plist-member cur-args :group))
+                   spec
+                   (seq-some (lambda (a)
+                               (eq (agent-shell-workflow--arg-key (car a)) :group))
+                             (agent-shell-workflow-spec-args spec)))
+          (setq keys (plist-put (copy-sequence keys) :args
+                                (plist-put (copy-sequence cur-args) :group group))))))
     (cond
+     ((null repos) nil)
      ((plist-get keys :workspace)
       (apply #'agent-shell-workflow-dispatch-worktrees id repos
              (plist-put keys :together together)))
@@ -2192,6 +2289,8 @@ repository in `:together' mode."
                       (agent-shell-workflow-skip
                        (message "Workflow `%s' skipped for %s: %s" id dir (cadr err))
                        nil)
+                      (agent-shell-workflow-cancel
+                       (signal (car err) (cdr err)))
                       (error
                        (message "Workflow `%s' failed for %s: %s"
                                 id dir (error-message-string err))

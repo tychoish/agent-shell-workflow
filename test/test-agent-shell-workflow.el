@@ -4331,6 +4331,184 @@ and prompt is enqueued for target shell."
                 (agent-shell-workflow-library--diff-review-remediate-post-op
                  nil '(:args (:review-file "/nonexistent/review.json")) "ok")))))
 
+(ert-deftest agent-shell-workflow/dispatch-group-serial-cancel-aborts-before-enqueue ()
+  "Cancelling target selection in serial mode aborts before any side effects."
+  (asw-test/with-repo-dirs (dir-a dir-b)
+    (asw-test/isolate
+     (let ((pre-ran nil)
+           (args-ran nil)
+           (enqueued nil)
+           (created nil)
+           (prompts 0))
+       (agent-shell-workflow-define test-serial-cancel
+         :template "{{repos}}"
+         :serial t
+         :target :session-reuse
+         :pre-op (lambda (ctx) (setq pre-ran t) ctx))
+       (cl-letf (((symbol-function 'agent-shell-workflow--shell-buffers)
+                  (lambda (&rest _) nil))
+                 ((symbol-function 'y-or-n-p)
+                  (lambda (&rest _)
+                    (setq prompts (1+ prompts))
+                    (= prompts 1)))
+                 ((symbol-function 'agent-shell-workflow--collect-args)
+                  (lambda (&rest _) (setq args-ran t) nil))
+                 ((symbol-function 'agent-shell-workflow--call-create-shell)
+                  (lambda (&rest _) (setq created t) nil))
+                 ((symbol-function 'agent-shell-workflow--enqueue-for-buffer)
+                  (lambda (&rest _) (setq enqueued t) nil)))
+         (should-error
+          (agent-shell-workflow-dispatch-group
+           'test-serial-cancel (list dir-a dir-b))
+          :type 'agent-shell-workflow-cancel)
+         (should (= prompts 2))
+         (should-not args-ran)
+         (should-not pre-ran)
+         (should-not created)
+         (should-not enqueued))))))
+
+(ert-deftest agent-shell-workflow/dispatch-group-serial-honors-target-ask ()
+  "Serial group dispatch honors `:target :ask' instead of ignoring `:target'."
+  (asw-test/with-repo-dirs (dir-a dir-b)
+    (asw-test/isolate
+     (let* ((buf-a (generate-new-buffer "asw-ask-a"))
+            (buf-b (generate-new-buffer "asw-ask-b"))
+            (picked nil)
+            (enqueued nil))
+       (agent-shell-workflow-define test-serial-ask
+         :template "{{repos}}"
+         :serial t
+         :shell-reuse always
+         :target :session-reuse)
+       (unwind-protect
+           (cl-letf (((symbol-function 'agent-shell-workflow--pick-dispatch-target)
+                      (lambda (dir &rest _)
+                        (push dir picked)
+                        (if (equal (file-truename dir) (file-truename dir-a))
+                            buf-a
+                          buf-b)))
+                     ((symbol-function 'agent-shell-workflow--enqueue-for-buffer)
+                      (lambda (_spec ctx buf _submit _status)
+                        (push (cons (plist-get ctx :context-dir) buf) enqueued)
+                        'ok)))
+             (agent-shell-workflow-dispatch-group
+              'test-serial-ask (list dir-a dir-b) :target :ask)
+             (should (equal (nreverse picked) (list dir-a dir-b)))
+             (should (equal (nreverse enqueued)
+                            (list (cons dir-a buf-a) (cons dir-b buf-b)))))
+         (kill-buffer buf-a)
+         (kill-buffer buf-b))))))
+
+(ert-deftest agent-shell-workflow/dispatch-group-serial-clears-idle-first-repo-only ()
+  "Serial dispatch clears an idle reused shell only when unblocked by deps."
+  (asw-test/with-repo-dirs (dir-a dir-b)
+    (asw-test/isolate
+     (let* ((buf-a (generate-new-buffer "asw-clr-a"))
+            (buf-b (generate-new-buffer "asw-clr-b"))
+            (cleared nil)
+            (counter 0))
+       (agent-shell-workflow-define test-serial-clear
+         :template "{{repos}}"
+         :serial t
+         :shell-reuse always
+         :clear t
+         :target :session-reuse)
+       (unwind-protect
+           (cl-letf (((symbol-function 'agent-shell-workflow--shell-buffers)
+                      (lambda (dir &rest _)
+                        (if (equal (file-truename dir) (file-truename dir-a))
+                            (list buf-a)
+                          (list buf-b))))
+                     ((symbol-function 'agent-shell-workflow--fresh-shell-p)
+                      (lambda (_) nil))
+                     ((symbol-function 'agent-shell-workflow--buffer-busy-p)
+                      (lambda (_) nil))
+                     ((symbol-function 'agent-shell-workflow--maybe-clear-reused-buffer)
+                      (lambda (buf _spec) (push buf cleared) t))
+                     ((symbol-function 'agent-shell-queue-enqueue-with-spec)
+                      (lambda (&rest kargs)
+                        (setq counter (1+ counter))
+                        (let ((item (agent-shell-queue--make-item
+                                     (plist-get kargs :args) nil
+                                     (plist-get kargs :kind))))
+                          (setf (agent-shell-queue-item-id item) (format "c%d" counter))
+                          item)))
+                     ((symbol-function 'agent-shell-queue--save) #'ignore)
+                     ((symbol-function 'agent-shell-queue--refresh-buffer) #'ignore)
+                     ((symbol-function 'agent-shell-queue--send-next-for-buffer) #'ignore))
+             (agent-shell-workflow-dispatch-group 'test-serial-clear (list dir-a dir-b))
+             (should (equal cleared (list buf-a))))
+         (kill-buffer buf-a)
+         (kill-buffer buf-b))))))
+
+(ert-deftest agent-shell-workflow/dispatch-group-iterate-propagates-cancel ()
+  "Iterate group dispatch stops immediately on `agent-shell-workflow-cancel'."
+  (asw-test/isolate
+   (let (seen)
+     (cl-letf (((symbol-function 'agent-shell-workflow-dispatch)
+                (lambda (_id &rest keys)
+                  (let ((dir (plist-get keys :context-dir)))
+                    (push dir seen)
+                    (signal 'agent-shell-workflow-cancel
+                            '("Aborted: cancelled shell selection"))))))
+       (should-error
+        (agent-shell-workflow-dispatch-group
+         'x '("/tmp/first" "/tmp/second") :together nil :serial nil)
+        :type 'agent-shell-workflow-cancel)
+       (should (equal seen '("/tmp/first")))))))
+
+(ert-deftest agent-shell-workflow/dispatch-group-empty-and-group-arg ()
+  "Empty group returns nil; symbol group forwards `:group' when declared."
+  (asw-test/isolate
+   (agent-shell-workflow-define test-grp-arg
+     :args ((group :prompt "Group: " :type symbol :optional t))
+     :template "{{args.group}}: {{repos}}"
+     :together t)
+   (let (captured)
+     (cl-letf (((symbol-function 'agent-shell-workflow-dispatch)
+                (lambda (_id &rest keys)
+                  (setq captured keys)
+                  'ok)))
+       (let ((agent-shell-workflow-repo-groups '((empty) (demo . ("/tmp/r1")))))
+         (should (null (agent-shell-workflow-dispatch-group 'test-grp-arg '())))
+         (should-not captured)
+         (agent-shell-workflow-dispatch-group 'test-grp-arg 'demo)
+         (should (eq (plist-get (plist-get captured :args) :group) 'demo))
+         (agent-shell-workflow-dispatch-group 'test-grp-arg 'demo :args '(:group custom))
+         (should (eq (plist-get (plist-get captured :args) :group) 'custom)))))))
+
+(ert-deftest agent-shell-workflow/group-templates-render-repos ()
+  "group-create-commit, its series variant, and group-fix-ci render `{{repos}}'."
+  (let* ((ctx '(:repos ("/tmp/repo-a/" "/tmp/repo-b/") :args (:branch "main")))
+         (commit (agent-shell-workflow-render
+                  (agent-shell-workflow-spec-template
+                   (agent-shell-workflow-get 'group-create-commit))
+                  ctx))
+         (series (agent-shell-workflow-render
+                  (agent-shell-workflow-spec-template
+                   (agent-shell-workflow-get 'group-create-commit-series))
+                  ctx))
+         (fix-ci (agent-shell-workflow-render
+                  (agent-shell-workflow-spec-template
+                   (agent-shell-workflow-get 'group-fix-ci))
+                  ctx)))
+    (dolist (text (list commit series fix-ci))
+      (should (string-match-p "/tmp/repo-a/" text))
+      (should (string-match-p "/tmp/repo-b/" text)))
+    (should (string-match-p "logical series of commits" series))))
+
+(ert-deftest agent-shell-workflow/fix-ci-group-passes-group-arg ()
+  "`agent-shell-workflow-fix-ci-group' forwards `:group' in `:args'."
+  (let (captured)
+    (cl-letf (((symbol-function 'agent-shell-workflow-dispatch-group)
+               (lambda (id group &rest keys)
+                 (setq captured (list id group keys)))))
+      (agent-shell-workflow-fix-ci-group 'elisp "feat/x")
+      (should (eq (car captured) 'group-fix-ci))
+      (should (eq (cadr captured) 'elisp))
+      (should (equal (plist-get (caddr captured) :args)
+                     '(:group elisp :branch "feat/x"))))))
+
 (provide 'test-agent-shell-workflow)
 
 ;;; test-agent-shell-workflow.el ends here

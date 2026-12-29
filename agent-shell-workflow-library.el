@@ -384,12 +384,15 @@ all repositories in parallel asynchronously."
          (instructions :prompt "Additional instructions (optional): " :optional t))
   :serial t
   :shell-reuse always
-  :template "Create one git commit in each dirty repository in group `{{args.group}}`.
+  :template "Create one git commit in each dirty repository below:
+
+{{repos}}
 
 First, discover and call `magit_dash_git_context` on the `magit-dash` MCP service
-with `repos` set to the repositories in this group (or `root` for the current
-checkout). It runs asynchronously off the main thread and returns `dirty` and
-`clean` arrays with per-repo `branch`, `status`, `log`, and `diff_file` links.
+with `repos` set to the repositories listed above (or `root` matching the single
+checkout when only one path is listed). It runs asynchronously off the main thread
+and returns `dirty` and `clean` arrays with per-repo `branch`, `status`, `log`,
+and `diff_file` links.
 
 {{args.instructions}}
 
@@ -412,8 +415,8 @@ checkout). It runs asynchronously off the main thread and returns `dirty` and
               :id group-create-commit-series
               :doc "Organize uncommitted changes across a repository group into commit series"
               :template-replace
-              (("Create one git commit in each dirty repository in group"
-                . "Create a logical series of commits (or a single commit if a repository's changes are cohesive; inspect each repository's changes and decide) in each dirty repository in group")))))
+              (("Create one git commit in each dirty repository below:"
+                . "Create a logical series of commits (or a single commit if a repository's changes are cohesive; inspect each repository's changes and decide) in each dirty repository below:")))))
 
 ;; Org task implementation
 
