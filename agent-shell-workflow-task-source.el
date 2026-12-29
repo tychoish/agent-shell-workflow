@@ -20,8 +20,8 @@
 (require 'seq)
 (require 'subr-x)
 
-(declare-function denote-mcp-plan-next-tasks "denote-workflow-plan" (file))
-(declare-function denote-mcp-plan-update "denote-workflow-plan" (file &rest args))
+(declare-function denote-workflow-plan-next-tasks "denote-workflow-plan" (file))
+(declare-function denote-workflow-plan-update "denote-workflow-plan" (file &rest args))
 (declare-function orgx-entry-log-note "orgx" (note &optional pos))
 (declare-function orgx-entry-set-todo "orgx" (state &optional pos log-note))
 
@@ -219,8 +219,8 @@ OPS keys: `:list-ready', `:claim', `:checkpoint', `:log-evidence',
 (defun agent-shell-workflow-task-source--org-list-ready (source)
   "List ready TODO tasks in SOURCE's Org file with task metadata."
   (let* ((file (plist-get source :file))
-         (plan-res (and (fboundp 'denote-mcp-plan-next-tasks)
-                        (ignore-errors (denote-mcp-plan-next-tasks file))))
+         (plan-res (and (fboundp 'denote-workflow-plan-next-tasks)
+                        (ignore-errors (denote-workflow-plan-next-tasks file))))
          (ready-ids (when (plist-get plan-res :ready)
                       (seq-map (lambda (item) (plist-get item :id))
                                (plist-get plan-res :ready))))
