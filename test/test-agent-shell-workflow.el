@@ -4509,6 +4509,128 @@ and prompt is enqueued for target shell."
       (should (equal (plist-get (caddr captured) :args)
                      '(:group elisp :branch "feat/x"))))))
 
+(ert-deftest agent-shell-workflow/pick-dispatch-target-quit-aborts ()
+  "C-g during shell selection signals `quit' instead of picking default."
+  (let ((buf (generate-new-buffer "*asw-quit-target*")))
+    (unwind-protect
+        (cl-letf (((symbol-function 'agent-shell-buffers)
+                   (lambda () (list buf)))
+                  ((symbol-function 'agent-shell-workflow--project-buffers)
+                   (lambda (_dir) (list buf)))
+                  ((symbol-function 'completing-read)
+                   (lambda (&rest _) (signal 'quit nil))))
+          (should (eq 'quit
+                      (condition-case nil
+                          (progn
+                            (agent-shell-workflow--pick-dispatch-target "/mock/dir")
+                            nil)
+                        (quit 'quit)))))
+      (kill-buffer buf))))
+
+(ert-deftest agent-shell-workflow/pick-dispatch-target-empty-input-cancels ()
+  "Empty input from shell selection signals `agent-shell-workflow-cancel'."
+  (let ((buf (generate-new-buffer "*asw-empty-target*")))
+    (unwind-protect
+        (cl-letf (((symbol-function 'agent-shell-buffers)
+                   (lambda () (list buf)))
+                  ((symbol-function 'agent-shell-workflow--project-buffers)
+                   (lambda (_dir) (list buf)))
+                  ((symbol-function 'annotated-completing-read)
+                   (lambda (&rest _) "")))
+          (should-error
+           (agent-shell-workflow--pick-dispatch-target "/mock/dir")
+           :type 'agent-shell-workflow-cancel))
+      (kill-buffer buf))))
+
+(ert-deftest agent-shell-workflow/dispatch-quit-during-shell-selection-aborts ()
+  "Quit during shell selection aborts dispatch before side effects or debounce."
+  (asw-test/isolate
+   (let ((buf (generate-new-buffer "*asw-dispatch-quit*"))
+         (args-ran nil)
+         (pre-ran nil)
+         (created nil)
+         (inserted nil)
+         (agent-shell-workflow-debounce-interval 60.0))
+     (agent-shell-workflow-define test-quit-abort
+       :template "Hello"
+       :target :ask
+       :pre-op (lambda (ctx) (setq pre-ran t) ctx))
+     (unwind-protect
+         (cl-letf (((symbol-function 'agent-shell-buffers)
+                    (lambda () (list buf)))
+                   ((symbol-function 'agent-shell-workflow--project-buffers)
+                    (lambda (_dir) (list buf)))
+                   ((symbol-function 'completing-read)
+                    (lambda (&rest _) (signal 'quit nil)))
+                   ((symbol-function 'agent-shell-workflow--collect-args)
+                    (lambda (&rest _) (setq args-ran t) nil))
+                   ((symbol-function 'agent-shell-workflow--call-create-shell)
+                    (lambda (&rest _) (setq created t) nil))
+                   ((symbol-function 'agent-shell-insert)
+                    (lambda (&rest _) (setq inserted t) nil)))
+           (should (eq 'quit
+                       (condition-case nil
+                           (progn
+                             (agent-shell-workflow-dispatch 'test-quit-abort
+                                                            :context-dir "/mock/dir")
+                             nil)
+                         (quit 'quit))))
+           (should-not args-ran)
+           (should-not pre-ran)
+           (should-not created)
+           (should-not inserted)
+           (should (zerop (map-length
+                           agent-shell-workflow--in-flight-dispatches))))
+       (kill-buffer buf)))))
+
+(ert-deftest agent-shell-workflow/dispatch-group-quit-aborts-all-modes ()
+  "Quit during shell selection aborts both iterate and serial group dispatch."
+  (asw-test/with-repo-dirs (dir-a dir-b)
+    (asw-test/isolate
+     (let ((seen-iter nil)
+           (seen-serial nil)
+           (buf (generate-new-buffer "*asw-group-quit*")))
+       (agent-shell-workflow-define test-grp-quit
+         :template "{{repos}}"
+         :target :ask)
+       (unwind-protect
+           (progn
+             (cl-letf (((symbol-function 'agent-shell-buffers)
+                        (lambda () (list buf)))
+                       ((symbol-function 'agent-shell-workflow--project-buffers)
+                        (lambda (_dir) (list buf)))
+                       ((symbol-function 'completing-read)
+                        (lambda (&rest _)
+                          (push 'prompt seen-iter)
+                          (signal 'quit nil))))
+               (should (eq 'quit
+                           (condition-case nil
+                               (progn
+                                 (agent-shell-workflow-dispatch-group
+                                  'test-grp-quit (list dir-a dir-b)
+                                  :serial nil :together nil)
+                                 nil)
+                             (quit 'quit))))
+               (should (= (length seen-iter) 1)))
+             (cl-letf (((symbol-function 'agent-shell-buffers)
+                        (lambda () (list buf)))
+                       ((symbol-function 'agent-shell-workflow--project-buffers)
+                        (lambda (_dir) (list buf)))
+                       ((symbol-function 'completing-read)
+                        (lambda (&rest _)
+                          (push 'prompt seen-serial)
+                          (signal 'quit nil))))
+               (should (eq 'quit
+                           (condition-case nil
+                               (progn
+                                 (agent-shell-workflow-dispatch-group
+                                  'test-grp-quit (list dir-a dir-b)
+                                  :serial t :together nil)
+                                 nil)
+                             (quit 'quit))))
+               (should (= (length seen-serial) 1))))
+         (kill-buffer buf))))))
+
 (provide 'test-agent-shell-workflow)
 
 ;;; test-agent-shell-workflow.el ends here

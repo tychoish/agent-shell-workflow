@@ -984,10 +984,11 @@ then other open agent shells, and the queue option."
   "Prompt the user to select a dispatch target via `annotated-completing-read'.
 Offers open shells (prioritizing current project ready before busy),
 new shells in DIR for each available agent shell, and task queue.
-PROMPT, when non-nil, overrides the default completion prompt."
+PROMPT, when non-nil, overrides the default completion prompt.
+Signals `quit' if the user cancels selection, and
+`agent-shell-workflow-cancel' on empty input."
   (let* ((effective-dir (agent-shell-workflow--canonicalize-dir (or dir default-directory)))
          (candidates (agent-shell-workflow--target-candidates effective-dir))
-         (default-cand (caar candidates))
          (prompt-str (or prompt
                          (format "Dispatch workflow to [%s]: "
                                  (file-name-nondirectory (directory-file-name effective-dir)))))
@@ -995,7 +996,6 @@ PROMPT, when non-nil, overrides the default completion prompt."
                   candidates
                   :prompt prompt-str
                   :category 'agent-shell-target
-                  :default default-cand
                   :require-match t
                   :history 'agent-shell-workflow-target-history)))
     (cond
@@ -1004,14 +1004,16 @@ PROMPT, when non-nil, overrides the default completion prompt."
      ((and (consp choice) (eq (car choice) :session-new)) choice)
      ((stringp choice)
       (let ((match (assoc choice candidates)))
-        (if match
-            (cddr match)
-          (cond
-           ((get-buffer choice) (get-buffer choice))
-           ((string-prefix-p ":" choice) (intern choice))
-           ((string-match-p "\\`\\[?new" (downcase choice)) :session-new)
-           ((string-match-p "queue" (downcase choice)) :queue)
-           (t choice)))))
+        (cond
+         (match (cddr match))
+         ((string-empty-p choice)
+          (signal 'agent-shell-workflow-cancel
+                  (list "Aborted: cancelled shell selection")))
+         ((get-buffer choice) (get-buffer choice))
+         ((string-prefix-p ":" choice) (intern choice))
+         ((string-match-p "\\`\\[?new" (downcase choice)) :session-new)
+         ((string-match-p "queue" (downcase choice)) :queue)
+         (t choice))))
      (t choice))))
 
 (defun agent-shell-workflow--resolve-target (target &optional dir)
@@ -1910,8 +1912,6 @@ a `display-buffer' action alist, or a function."
             (message "Workflow `%s' was just dispatched for %s; ignoring duplicate request"
                      id (file-name-nondirectory (directory-file-name canon-dir)))
             nil)
-        (when agent-shell-workflow-debounce-interval
-          (setf (map-elt agent-shell-workflow--in-flight-dispatches debounce-key) now))
         (let* ((effective-display
                 (agent-shell-workflow--resolve-display
                  buffer-display display
@@ -1946,6 +1946,8 @@ a `display-buffer' action alist, or a function."
                 busy-action (plist-get plan :busy-action)
                 chosen-deps (plist-get plan :deps)
                 effective-display (plist-get plan :display)))
+        (when agent-shell-workflow-debounce-interval
+          (setf (map-elt agent-shell-workflow--in-flight-dispatches debounce-key) now))
 
         ;; 2. Additional preflight clarifications and argument collection
         (let ((collected-args (agent-shell-workflow--collect-args spec args)))
