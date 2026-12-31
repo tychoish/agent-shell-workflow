@@ -42,11 +42,10 @@
 
 (declare-function agent-shell-buffers "agent-shell")
 (declare-function agent-shell-interrupt "agent-shell" (&optional force))
-(declare-function agent-shell-queue-store-items "agent-shell-queue-core" (store))
+(declare-function agent-shell-queue-list-items "agent-shell-queue-core" (&optional buffer status))
 (declare-function agent-shell-queue-item-args "agent-shell-queue-core" (item))
 (declare-function agent-shell-queue-item-id "agent-shell-queue-core" (item))
 (declare-function agent-shell-queue-remove "agent-shell-queue-core" (id))
-(defvar agent-shell-queue--store)
 
 (defun agent-shell-workflow--workspace-member (operation target-id)
   "Find TARGET-ID in OPERATION's members."
@@ -383,22 +382,18 @@ until their own verifier records an observed result."
 
 (defun agent-shell-workflow--workspace-cancel (operation)
   "Stop OPERATION's dedicated shells after durable cancellation."
-  (when (and (boundp 'agent-shell-queue--store)
-             agent-shell-queue--store
-             (fboundp 'agent-shell-queue-store-items))
+  (when (fboundp 'agent-shell-queue-list-items)
     (seq-do
-     (lambda (bucket)
-       (seq-do
-        (lambda (item)
-          (condition-case nil
-              (let* ((raw (agent-shell-queue-item-args item))
-                     (payload (if (stringp raw) (car (read-from-string raw)) raw)))
-                (when (equal (plist-get operation :operation-id)
-                             (plist-get (plist-get payload :ctx) :operation-id))
-                  (agent-shell-queue-remove (agent-shell-queue-item-id item))))
-            (error nil)))
-        (copy-sequence (cdr bucket))))
-     (copy-tree (agent-shell-queue-store-items agent-shell-queue--store))))
+     (lambda (pair)
+       (let ((item (cdr pair)))
+         (condition-case nil
+             (let* ((raw (agent-shell-queue-item-args item))
+                    (payload (if (stringp raw) (car (read-from-string raw)) raw)))
+               (when (equal (plist-get operation :operation-id)
+                            (plist-get (plist-get payload :ctx) :operation-id))
+                 (agent-shell-queue-remove (agent-shell-queue-item-id item))))
+           (error nil))))
+     (copy-sequence (agent-shell-queue-list-items))))
   (seq-do (lambda (owned)
             (let ((buffer (plist-get owned :buffer)))
               (when (and (buffer-live-p buffer)

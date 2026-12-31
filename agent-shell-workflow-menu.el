@@ -41,6 +41,8 @@
 (declare-function agent-shell-workflow-resolve-repo-group "agent-shell-workflow")
 (declare-function agent-shell-workflow-spec-together "agent-shell-workflow" (spec))
 (declare-function agent-shell-workflow-spec-serial "agent-shell-workflow" (spec))
+(declare-function agent-shell-workflow-spec-effective-runtimes "agent-shell-workflow" (spec))
+(declare-function agent-shell-workflow-spec-effective-runtime "agent-shell-workflow" (spec))
 (declare-function agent-shell-workflow-dispatch-worktrees "agent-shell-workflow-workspace-actions")
 (declare-function agent-shell-workflow-workspace-preview "agent-shell-workflow-workspace-actions")
 (declare-function agent-shell-workflow-operation-list "agent-shell-workflow-operations")
@@ -172,7 +174,8 @@ is registered."
 
 ;;;###autoload
 (defun agent-shell-workflow-read-repo-group (&optional prompt)
-  "Prompt for a repository group from `agent-shell-workflow-repo-groups'."
+  "Prompt for a repository group from `agent-shell-workflow-repo-groups'.
+PROMPT overrides the default completion prompt."
   (unless agent-shell-workflow-repo-groups
     (user-error "No repository groups configured in `agent-shell-workflow-repo-groups'"))
   (let* ((table (seq-map
@@ -205,7 +208,7 @@ is registered."
 (defun agent-shell-workflow-read-repositories (&optional prompt)
   "Read one or more repository directories or `@group' names via PROMPT.
 Returns an expanded list of unique directory paths, defaulting to
-`(list default-directory)' when input is empty."
+`(list' `default-directory' `)' when input is empty."
   (let* ((candidates (agent-shell-workflow--repo-completion-candidates))
          (selected (completing-read-multiple
                     (or prompt "Repositories or @group (empty for current): ")
@@ -225,24 +228,58 @@ Returns an expanded list of unique directory paths, defaulting to
     (or (delete-dups resolved) (list default-directory))))
 
 ;;;###autoload
-(defun agent-shell-workflow-select (&optional category arg)
+(defun agent-shell-workflow-read-runtime (spec &optional prompt)
+  "Read a runtime symbol supported by workflow SPEC via ACR.
+Candidates come from `agent-shell-workflow-spec-effective-runtimes'.
+PROMPT defaults to \"Select runtime: \"."
+  (let* ((runtimes (agent-shell-workflow-spec-effective-runtimes spec))
+         (default-rt (agent-shell-workflow-spec-effective-runtime spec))
+         (table (seq-map
+                 (lambda (rt)
+                   (cons (symbol-name rt)
+                         (cons (if (eq rt default-rt) "[default]" "[runtime]")
+                               rt)))
+                 runtimes)))
+    (if (= (length runtimes) 1)
+        (car runtimes)
+      (annotated-completing-read
+       table
+       :prompt (or prompt
+                   (format "Select runtime for `%s': "
+                           (agent-shell-workflow-spec-id spec)))
+       :category 'agent-shell-runtime
+       :require-match t
+       :history 'agent-shell-workflow-runtime-history))))
+
+;;;###autoload
+(defun agent-shell-workflow-select (&optional category arg runtime)
   "Pick a registered workflow via `agent-shell-workflow-read' and dispatch it.
 With CATEGORY non-nil, only workflows in that category are offered.
 When ARG is non-nil (or invoked with `C-u'), prompt for dispatch target
 via a single flat ACR menu (active shell, existing shells, fresh
-foreground/background shells, or queued dispatch)."
-  (interactive (list nil current-prefix-arg))
+foreground/background shells, or queued dispatch), and prompt for runtime
+when the workflow supports multiple runtimes.  RUNTIME overrides the
+runtime symbol directly (pass `:ask' to always prompt)."
+  (interactive (list nil current-prefix-arg nil))
   (let* ((spec (agent-shell-workflow-read category))
-         (id (agent-shell-workflow-spec-id spec)))
+         (id (agent-shell-workflow-spec-id spec))
+         (runtimes (agent-shell-workflow-spec-effective-runtimes spec))
+         (chosen-rt (cond
+                     ((eq runtime :ask)
+                      (agent-shell-workflow-read-runtime spec))
+                     (runtime runtime)
+                     ((and arg (> (length runtimes) 1))
+                      (agent-shell-workflow-read-runtime spec))
+                     (t nil)))
+         (rt-args (when chosen-rt (list :runtime chosen-rt))))
     (if (or (agent-shell-workflow-spec-together spec)
             (agent-shell-workflow-spec-serial spec))
         (let ((repos (agent-shell-workflow-read-repositories
                       (format "Repositories or @group for `%s' (empty for current): " id))))
           (apply #'agent-shell-workflow-dispatch-group
-                 id repos (when arg (list :target :ask))))
-      (if arg
-          (agent-shell-workflow-dispatch id :target :ask)
-        (agent-shell-workflow-dispatch id)))))
+                 id repos (append (when arg (list :target :ask)) rt-args)))
+      (apply #'agent-shell-workflow-dispatch
+             id (append (when arg (list :target :ask)) rt-args)))))
 
 ;;;###autoload
 (defun agent-shell-workflow-select-group (&optional group category)

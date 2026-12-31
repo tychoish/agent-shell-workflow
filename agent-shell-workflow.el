@@ -60,12 +60,21 @@
 (declare-function agent-shell-queue--agent-shell-buffer-p "agent-shell-queue")
 (declare-function agent-shell-queue-item-id "agent-shell-queue")
 (declare-function agent-shell-queue-item-status "agent-shell-queue")
+(declare-function agent-shell-queue-set-item-status "agent-shell-queue-core" (item status))
+(declare-function agent-shell-menu-buffer-annotation "agent-shell-menu" (buf))
 (declare-function agent-shell-queue-item-args "agent-shell-queue")
 (declare-function agent-shell-queue--item-by-id "agent-shell-queue")
 (declare-function agent-shell-queue--has-running-item-p "agent-shell-queue")
 (declare-function agent-shell-queue--send-next-for-buffer "agent-shell-queue")
 (declare-function agent-shell-queue--save "agent-shell-queue")
 (declare-function agent-shell-queue--refresh-buffer "agent-shell-queue")
+(declare-function agent-shell-queue-get-runtime "agent-shell-queue-runtime" (id))
+(declare-function agent-shell-queue-runtime-for-buffer "agent-shell-queue-runtime" (buf))
+(declare-function agent-shell-queue-runtime-spawn "agent-shell-queue-runtime" (spec))
+(declare-function agent-shell-queue-runtime-call "agent-shell-queue-runtime" (runtime slot &rest args))
+(declare-function agent-shell-queue-runtime--slot-subscribe "agent-shell-queue-runtime" (runtime))
+(declare-function agent-shell-queue-runtime--slot-unsubscribe "agent-shell-queue-runtime" (runtime))
+(declare-function agent-shell-queue-runtime--slot-extract-response "agent-shell-queue-runtime" (runtime))
 (defvar agent-shell-queue-item-done-hook)
 (declare-function shell-maker-busy "shell-maker")
 (declare-function agent-shell--active-requests-p "agent-shell")
@@ -448,7 +457,37 @@ Requires a clear operation defined for the target shell type/agent.")
 Each repository is queued against its own shell via `agent-shell-queue'.")
   (variants
    nil
-   :documentation "List of variant definitions for this workflow."))
+   :documentation "List of variant definitions for this workflow.")
+  (supported-runtimes
+   nil
+   :documentation
+   "Optional list of runtime symbols supported by this workflow.
+When nil, defaults to `(agent-shell)'.")
+  (default-runtime
+   nil
+   :documentation
+   "Optional default runtime symbol for this workflow.
+When nil, defaults to `agent-shell'.")
+  (gptel
+   nil
+   :documentation
+   "Optional plist of `gptel-agent' runtime configuration metadata.
+Recognized keys include `:task-profile', `:tools', `:permission-profile',
+`:allowed-commands', `:denied-command-regexps', `:mcp-enabled',
+`:mcp-services', `:mcp-gated', `:embed-git-context', `:max-tokens',
+`:temperature', `:system', `:preset', and `:stream'."))
+
+(defun agent-shell-workflow-spec-effective-runtimes (spec)
+  "Return the non-empty list of runtime symbols supported by SPEC."
+  (or (and spec (agent-shell-workflow-spec-supported-runtimes spec))
+      (list (or (and spec (agent-shell-workflow-spec-default-runtime spec))
+                'agent-shell))))
+
+(defun agent-shell-workflow-spec-effective-runtime (spec)
+  "Return the effective default runtime symbol for SPEC."
+  (or (and spec (agent-shell-workflow-spec-default-runtime spec))
+      (car (and spec (agent-shell-workflow-spec-supported-runtimes spec)))
+      'agent-shell))
 
 (defvar agent-shell-workflow-registry (make-hash-table :test #'eq)
   "Hash table of symbol id to `agent-shell-workflow-spec'.
@@ -561,7 +600,7 @@ POLICY can be a keyword or symbol."
        ((equal name "prompt") 'prompt)
        (t (intern name))))))
 
-(cl-defun agent-shell-workflow-register (&key id doc category args pre-op template submit target post-op clear clear-before variants shell-reuse new-shell-providers providers buffer-display display together serial)
+(cl-defun agent-shell-workflow-register (&key id doc category args pre-op template submit target post-op clear clear-before variants shell-reuse new-shell-providers providers buffer-display display together serial supported-runtimes default-runtime gptel)
   "Register a workflow spec.
 The spec is built from ID, DOC, CATEGORY, ARGS, PRE-OP,
 TEMPLATE, SUBMIT, TARGET, POST-OP, CLEAR (or CLEAR-BEFORE), and VARIANTS.
@@ -571,6 +610,10 @@ BUFFER-DISPLAY (or DISPLAY) specifies `:foreground', `:background',
 or `:display'.  TOGETHER non-nil defaults group dispatches to one session.
 SERIAL non-nil defaults group dispatches to serial execution across per-repo
 shells via `agent-shell-queue'.
+SUPPORTED-RUNTIMES lists runtime ID symbols this workflow supports
+\(defaulting to `(agent-shell)').  DEFAULT-RUNTIME sets the preferred
+runtime symbol (defaulting to `agent-shell').  GPTEL is an optional
+plist of scoped `gptel-agent' configuration metadata.
 Re-registering an existing ID replaces the entry."
   (unless id
     (error "Agent-shell-workflow: `:id' is required"))
@@ -590,7 +633,10 @@ Re-registering an existing ID replaces the entry."
                 :variants variants
                 :shell-reuse effective-shell-reuse
                 :new-shell-providers effective-providers
-                :buffer-display effective-display)))
+                :buffer-display effective-display
+                :supported-runtimes supported-runtimes
+                :default-runtime default-runtime
+                :gptel gptel)))
     (setf (map-elt agent-shell-workflow-registry id) spec)
     (when variants
       (dolist (var-spec variants)
@@ -636,7 +682,16 @@ Re-registering an existing ID replaces the entry."
            :buffer-display (agent-shell-workflow--normalize-display
                             (or (plist-get (cdr var-spec) :buffer-display)
                                 (plist-get (cdr var-spec) :display)
-                                effective-display))))))
+                                effective-display))
+           :supported-runtimes (if (plist-member (cdr var-spec) :supported-runtimes)
+                                   (plist-get (cdr var-spec) :supported-runtimes)
+                                 supported-runtimes)
+           :default-runtime (if (plist-member (cdr var-spec) :default-runtime)
+                                (plist-get (cdr var-spec) :default-runtime)
+                              default-runtime)
+           :gptel (if (plist-member (cdr var-spec) :gptel)
+                      (plist-get (cdr var-spec) :gptel)
+                    gptel)))))
     spec))
 
 (defmacro agent-shell-workflow-define (id &rest keys)
@@ -644,10 +699,11 @@ Re-registering an existing ID replaces the entry."
 KEYS is a plist accepting the same keys as `agent-shell-workflow-register'
 \(:doc :category :args :pre-op :template :submit :target :post-op
  :clear :clear-before :together :serial :variants :shell-reuse
- :new-shell-providers :providers :buffer-display :display).
-:args, :variants, :target, :shell-reuse, :buffer-display, and
-:new-shell-providers accept quoted or bare symbols and are quoted
-automatically."
+ :new-shell-providers :providers :buffer-display :display
+ :supported-runtimes :default-runtime :gptel).
+:args, :variants, :target, :shell-reuse, :buffer-display,
+:new-shell-providers, :supported-runtimes, :default-runtime, and :gptel
+accept quoted or bare symbols/lists and are quoted automatically."
   (declare (indent 1))
   (let ((keys (copy-sequence keys)))
     (when (plist-member keys :args)
@@ -674,6 +730,16 @@ automatically."
       (setq keys (plist-put keys :new-shell-providers (list 'quote (plist-get keys :new-shell-providers)))))
     (when (plist-member keys :providers)
       (setq keys (plist-put keys :providers (list 'quote (plist-get keys :providers)))))
+    (dolist (kw '(:supported-runtimes :gptel))
+      (when (plist-member keys kw)
+        (let ((val (plist-get keys kw)))
+          (unless (eq (car-safe val) 'quote)
+            (setq keys (plist-put keys kw (list 'quote val)))))))
+    (when (and (plist-member keys :default-runtime)
+               (symbolp (plist-get keys :default-runtime))
+               (not (keywordp (plist-get keys :default-runtime))))
+      (setq keys (plist-put keys :default-runtime
+                            (list 'quote (plist-get keys :default-runtime)))))
     `(agent-shell-workflow-register :id ',id ,@keys)))
 
 (define-obsolete-function-alias 'register-agent-shell-workflow #'agent-shell-workflow-define "0.2.0")
@@ -862,10 +928,10 @@ or where either directory is within the other."
                 (agent-shell-buffers))))
 
 (defun agent-shell-workflow--buffer-annotation (buf)
-  "Return an annotation string for BUF, resembling `agent-shell-switch-buffer`."
-  (or (when (fboundp 'agent-shell-menu--buffer-annotation)
+  "Return an annotation string for BUF, resembling `agent-shell-switch-buffer'."
+  (or (when (fboundp 'agent-shell-menu-buffer-annotation)
         (condition-case nil
-            (agent-shell-menu--buffer-annotation buf)
+            (agent-shell-menu-buffer-annotation buf)
           (error nil)))
       (when (buffer-live-p buf)
         (with-current-buffer buf
@@ -1461,12 +1527,12 @@ ancestors to break circular references."
     merged))
 
 (defun agent-shell-workflow--set-queue-item-status (item status)
-  "Set `agent-shell-queue' ITEM status to STATUS without compile-time coupling."
-  (when (recordp item)
-    (when-let* ((offset (and (fboundp 'cl-struct-slot-offset)
-                             (ignore-errors
-                               (cl-struct-slot-offset 'agent-shell-queue-item 'status)))))
-      (aset item offset status))))
+  "Set `agent-shell-queue' ITEM status to STATUS via public queue API.
+Logs and returns nil when `agent-shell-queue-set-item-status' is unavailable."
+  (if (fboundp 'agent-shell-queue-set-item-status)
+      (agent-shell-queue-set-item-status item status)
+    (message "agent-shell-workflow: cannot set item status; `agent-shell-queue-set-item-status' unavailable")
+    nil))
 
 (defun agent-shell-workflow--enqueue-for-buffer (spec ctx shell-buffer submit &optional initial-status)
   "Add prompt for SPEC, CTX, and SUBMIT to `agent-shell-queue' for SHELL-BUFFER.
@@ -1836,12 +1902,180 @@ Returns a plist with `:target', `:shell-buffer', `:config', `:busy-action',
           :deps chosen-deps
           :display effective-display)))
 
+;;; Runtime-neutral dispatch helpers
+
+(defun agent-shell-workflow--runtime-available-p ()
+  "Return non-nil when `agent-shell-queue-runtime' dispatch is available."
+  (and (fboundp 'agent-shell-queue-get-runtime)
+       (fboundp 'agent-shell-queue-runtime-spawn)
+       (fboundp 'agent-shell-queue-runtime-call)))
+
+(defun agent-shell-workflow--validate-runtime
+    (spec runtime-id &optional allow-unsupported)
+  "Validate that RUNTIME-ID is allowed for SPEC unless ALLOW-UNSUPPORTED."
+  (let ((supported (agent-shell-workflow-spec-effective-runtimes spec)))
+    (unless (or allow-unsupported (memq runtime-id supported))
+      (user-error "Workflow `%s' does not support runtime `%s' (supported: %S)"
+                  (agent-shell-workflow-spec-id spec) runtime-id supported))
+    runtime-id))
+
+(cl-defun agent-shell-workflow--runtime-spawn-spec
+    (spec runtime-id dir &key display providers model headless role
+          permission-profile)
+  "Translate workflow SPEC into an `agent-shell-queue-runtime-spawn' plist.
+For `gptel-agent', forwards `:gptel' metadata (mapping `:tools' to
+`:allowed-tools').  For other runtimes, forwards DIR, DISPLAY,
+PROVIDERS, ROLE, and PERMISSION-PROFILE."
+  (let* ((eff-display (or display
+                          (agent-shell-workflow--resolve-display
+                           (agent-shell-workflow-spec-buffer-display spec))))
+         (eff-headless (if headless
+                           headless
+                         (eq eff-display :background)))
+         (out (list :runtime runtime-id
+                    :dir dir
+                    :display eff-display
+                    :headless eff-headless)))
+    (when model
+      (setq out (plist-put out :model-id model)))
+    (when role
+      (setq out (plist-put out :role role)))
+    (when permission-profile
+      (setq out (plist-put out :permission-profile permission-profile)))
+    (if (eq runtime-id 'gptel-agent)
+        (let ((meta (agent-shell-workflow-spec-gptel spec)))
+          (dolist (key '(:task-profile :permission-profile :allowed-commands
+                         :denied-command-regexps :mcp-enabled :mcp-services
+                         :mcp-gated :embed-git-context :max-tokens
+                         :temperature :system :preset :stream :model-id))
+            (when (and (plist-member meta key)
+                       (not (plist-member out key)))
+              (setq out (plist-put out key (plist-get meta key)))))
+          (when (and (plist-member meta :tools)
+                     (not (plist-member out :allowed-tools)))
+            (setq out (plist-put out :allowed-tools (plist-get meta :tools)))))
+      (let ((eff-providers
+             (or providers
+                 (agent-shell-workflow-spec-new-shell-providers spec))))
+        (when eff-providers
+          (setq out (plist-put out :providers eff-providers)))))
+    out))
+
+(cl-defun agent-shell-workflow--dispatch-via-runtime
+    (spec runtime-id dir &key args submit display providers model headless
+          target role permission-profile allow-unsupported-runtime
+          repos context-dir manifest operation-id target-id
+          operation-generation)
+  "Dispatch SPEC through `agent-shell-queue-runtime' for RUNTIME-ID.
+Selects or spawns the runtime session, runs `pre-op', renders the
+prompt, subscribes to `turn-complete' when `post-op' is present, and
+submits via `agent-shell-queue-runtime-call'."
+  (unless (agent-shell-workflow--runtime-available-p)
+    (user-error "Runtime dispatch requires `agent-shell-queue-runtime'"))
+  (let* ((eff-rt-id (or runtime-id
+                        (agent-shell-workflow-spec-effective-runtime spec)))
+         (rt (or (agent-shell-queue-get-runtime eff-rt-id)
+                 (user-error "Unknown session runtime: %S" eff-rt-id)))
+         (eff-submit (if (null submit)
+                         (agent-shell-workflow-spec-submit spec)
+                       submit))
+         (eff-display (agent-shell-workflow--resolve-display
+                       display
+                       (agent-shell-workflow-spec-buffer-display spec))))
+    (agent-shell-workflow--validate-runtime
+     spec eff-rt-id allow-unsupported-runtime)
+    (let* ((collected-args (agent-shell-workflow--collect-args spec args))
+           (spawn-spec (agent-shell-workflow--runtime-spawn-spec
+                        spec eff-rt-id dir
+                        :display eff-display
+                        :providers providers
+                        :model model
+                        :headless headless
+                        :role role
+                        :permission-profile permission-profile))
+           (buf (if (and (bufferp target) (buffer-live-p target))
+                    target
+                  (agent-shell-queue-runtime-spawn spawn-spec)))
+           (initial-ctx (list :args collected-args
+                              :runtime eff-rt-id
+                              :target target
+                              :shell-buffer buf
+                              :submit eff-submit
+                              :context-dir (or context-dir dir)
+                              :repos (or repos (list dir))
+                              :buffer-display eff-display
+                              :manifest manifest
+                              :operation-id operation-id
+                              :target-id target-id
+                              :operation-generation operation-generation))
+           (result nil))
+      (unless (buffer-live-p buf)
+        (error "Runtime `%s' failed to produce a live buffer" eff-rt-id))
+      (let ((default-directory dir))
+        (agent-shell-workflow-exec-pre
+         spec initial-ctx
+         (lambda (updated-ctx)
+           (let* ((merged (agent-shell-workflow--merge-ctx
+                           initial-ctx updated-ctx))
+                  (eff-dir (or (plist-get merged :context-dir) dir))
+                  (default-directory eff-dir)
+                  (rendered (agent-shell-workflow-render
+                             (agent-shell-workflow-spec-template spec) merged))
+                  (sub nil)
+                  (completed nil)
+                  (start-tok nil))
+             (when (and (agent-shell-workflow-spec-post-op spec)
+                        (fboundp 'agent-shell-queue-runtime--slot-subscribe)
+                        (agent-shell-queue-runtime--slot-subscribe rt))
+               (setq sub
+                     (agent-shell-queue-runtime-call
+                      rt 'subscribe buf 'turn-complete
+                      (lambda (payload)
+                        (unless completed
+                          (setq completed t)
+                          (when (and sub
+                                     (fboundp 'agent-shell-queue-runtime--slot-unsubscribe)
+                                     (agent-shell-queue-runtime--slot-unsubscribe rt))
+                            (ignore-errors
+                              (agent-shell-queue-runtime-call
+                               rt 'unsubscribe buf sub)))
+                          (let ((resp
+                                 (or (and (listp payload)
+                                          (plist-get payload :response))
+                                     (and (fboundp 'agent-shell-queue-runtime--slot-extract-response)
+                                          (agent-shell-queue-runtime--slot-extract-response rt)
+                                          (agent-shell-queue-runtime-call
+                                           rt 'extract-response buf start-tok))
+                                     "")))
+                            (agent-shell-workflow--apply-post-result
+                             (agent-shell-workflow-exec-post
+                              spec buf merged resp)
+                             buf)))))))
+             (setq start-tok
+                   (agent-shell-queue-runtime-call
+                    rt 'submit buf rendered
+                    (list :display eff-display :submit eff-submit)))
+             (unless noninteractive
+               (agent-shell-workflow--show-buffer buf eff-display))
+             (agent-shell-workflow--announce
+              (agent-shell-workflow-spec-id spec) eff-dir)
+             (setq result (list :runtime eff-rt-id
+                                :buffer buf
+                                :start-token start-tok
+                                :rendered rendered
+                                :subscription sub
+                                :spawn-spec spawn-spec))))))
+      result)))
+
 ;;;###autoload
 (cl-defun agent-shell-workflow-dispatch (id &key args target submit context-dir repos
                                             shell-dir workspace manifest
                                             operation-id target-id operation-generation
                                             shell-reuse new-shell-providers providers
                                             buffer-display display no-debounce
+                                            runtime model headless role
+                                            permission-profile
+                                            allow-unsupported-runtime
                                             &allow-other-keys)
   "Instantiate the workflow ID and dispatch it.
 ARGS is a plist supplying template values; missing required args
@@ -1866,13 +2100,22 @@ NEW-SHELL-PROVIDERS (or PROVIDERS) overrides shell providers when spawning.
 BUFFER-DISPLAY (or DISPLAY; BUFFER-DISPLAY wins) overrides the spec's
 display.  See `agent-shell-workflow--normalize-display' for the accepted
 values: `:foreground'/`focus', `:display'/`show', `:background'/`bury',
-a `display-buffer' action alist, or a function."
+a `display-buffer' action alist, or a function.
+RUNTIME selects a `agent-shell-queue-runtime' backend (for example
+`agent-shell' or `gptel-agent'); when supplied or when the spec's
+default runtime is not `agent-shell', dispatches through the runtime
+vtable using `:gptel' metadata when targeting `gptel-agent'.  MODEL,
+HEADLESS, ROLE, and PERMISSION-PROFILE are forwarded to the runtime
+spawn spec.  ALLOW-UNSUPPORTED-RUNTIME bypasses the spec's
+`:supported-runtimes' check."
   (let* ((source-marker (point-marker))
          (spec (or (agent-shell-workflow-get id)
                    (error "Agent-shell-workflow: no workflow registered with id `%s'" id)))
          (dir (or context-dir (car repos) default-directory))
          (canon-dir (agent-shell-workflow--canonicalize-dir dir))
          (canon-repos (seq-map #'agent-shell-workflow--canonicalize-dir (or repos (list dir))))
+         (spec-default-rt (agent-shell-workflow-spec-effective-runtime spec))
+         (use-runtime-dispatch (or runtime (not (eq spec-default-rt 'agent-shell))))
          (snapshot (and workspace
                         (agent-shell-workflow-resolve-workspace workspace canon-repos)))
          (workspace-target
@@ -1889,6 +2132,26 @@ a `display-buffer' action alist, or a function."
          (debounce-key (list id canon-dir (sort (copy-sequence canon-repos) #'string<)))
          (now (float-time))
          (last-time (map-elt agent-shell-workflow--in-flight-dispatches debounce-key)))
+    (when use-runtime-dispatch
+      (cl-return-from agent-shell-workflow-dispatch
+        (agent-shell-workflow--dispatch-via-runtime
+         spec (or runtime spec-default-rt) shell-directory
+         :args args
+         :submit submit
+         :display (or buffer-display display)
+         :providers (or new-shell-providers providers)
+         :model model
+         :headless headless
+         :target target
+         :role role
+         :permission-profile permission-profile
+         :allow-unsupported-runtime allow-unsupported-runtime
+         :repos canon-repos
+         :context-dir dir
+         :manifest (or manifest snapshot)
+         :operation-id operation-id
+         :target-id target-id
+         :operation-generation operation-generation)))
     (when workspace
       (unless workspace-target
         (user-error "Workspace %s does not include checkout %s" workspace canon-dir))

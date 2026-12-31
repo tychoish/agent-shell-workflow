@@ -229,6 +229,28 @@ asynchronously off the main thread and returns `dirty`, `clean`, `status`,
 - Include a `Co-authored-by:` trailer identifying the AI assistant."
   :submit t
   :target :session-reuse
+  :supported-runtimes (agent-shell gptel-agent)
+  :default-runtime agent-shell
+  :gptel (:task-profile commit-changes
+          :tools ("Bash")
+          :permission-profile leaf-worktree
+          :allowed-commands
+          ("\\`git[[:space:]]+\\(?:status\\|diff\\|log\\|branch\\|rev-parse\\|show\\|add\\|commit\\)\\(?:[[:space:]]\\|$\\)")
+          :denied-command-regexps
+          ("\\bgit[[:space:]]+-c\\b"
+           "\\bgit[[:space:]]+push\\b"
+           "\\bgit[[:space:]]+reset\\b"
+           "\\bgit[[:space:]]+checkout[[:space:]]+--\\b"
+           "\\bgit[[:space:]]+clean\\b"
+           "\\bgit[[:space:]]+branch\\b.*\\(?:-[dDfMm]\\|--delete\\|--force\\|--move\\|--copy\\)"
+           "\\bgit[[:space:]]+\\(?:diff\\|show\\)\\b.*\\(?:--no-ind\\|--out\\|--ext-diff\\)"
+           "--output\\b"
+           "\\bgit[[:space:]]+commit\\b.*\\(?:--no-ver\\|--ame\\|--file\\|--temp\\|--pathspec-from-file\\|-[a-zA-Z]*[nF]\\)")
+          :mcp-enabled nil
+          :embed-git-context t
+          :max-tokens 1024
+          :temperature 0.0
+          :stream nil)
   :variants ((series
               :id create-commit-series
               :doc "Organize uncommitted changes into a logical series of conventional commits"
