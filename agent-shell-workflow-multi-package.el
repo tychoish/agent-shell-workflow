@@ -934,17 +934,21 @@ returns `dirty`/`clean` splits with `branch`, `status`, `log`, and `diff_file` l
   :post-op #'agent-shell-workflow-multi-package--fix-ci-post-op
   :together t
   :clear t
-  :template "Investigate and fix the failing CI runs in multi-package run `{{args.multi-package-run-id}}` (branch `{{args.branch}}`).
+  :template (concat
+             "Fix CI in multi-package run `{{args.multi-package-run-id}}`
+(branch `{{args.branch}}`).
 
-For each failing repository, discover and call `magit_dash_ci_fetch_artifacts` on
-the `magit-dash` MCP service (with `repo`, optional `branch`, and `root`). It runs
-asynchronously off the main thread and returns `log_file`, `jobs_file`, `index_file`,
-`plan_file`, and `failing_jobs` (or `status: \"no-failing-run\"` for passing repos).
+{{repos}}
 
-## Instructions:
-1. Fetch and inspect failing logs in parallel (search/tail; avoid loading full logs).
-2. Implement targeted fixes and verify locally with narrow tests or `elisp_validate`.
-3. Do NOT push yet; the release coordinator will review your diffs before pushing."
+For each failing repository, discover and call `magit_dash_ci_fetch_artifacts`
+on `magit-dash` with `repo`, optional `branch`, and its checkout `root`. It returns
+`index_file`, `jobs_file`, `log_file`, `plan_file` and `failing_jobs`, or
+`status: \"no-failing-run\"` for passing repositories. Link each artifact index
+from a unified plan. The release coordinator reviews the local commits later;
+this repair operation must never push.
+
+"
+             agent-shell-workflow-library--fix-ci-instructions)
   :submit t
   :target :session-reuse
   :buffer-display :background)

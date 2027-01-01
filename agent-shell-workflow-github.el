@@ -500,26 +500,16 @@ asynchronously."
   :args ((repo :prompt "Repository: " :optional t)
          (run-id :prompt "Run ID: " :type integer :optional t)
          (branch :prompt "Branch: " :optional t))
-  :template "Fix the failing CI tasks in {{args.repo}} (run #{{args.run-id}}, branch {{args.branch}}).
+  :template (concat
+             "Fix CI in {{args.repo}} (run #{{args.run-id}}, branch {{args.branch}}).
 
-First, discover and call `magit_dash_ci_fetch_artifacts` on the `magit-dash`
-MCP service with the available arguments (`repo`, optional `run_id`, optional
-`branch`, and `root` matching this workspace checkout). It runs asynchronously
-off the main thread and returns paths to the downloaded artifacts:
-- Failed step log (`log_file`)
-- Failing jobs metadata (`jobs_file`)
-- CI triage index (`index_file`)
-- Fix plan path (`plan_file`)
+Discover and call `magit_dash_ci_fetch_artifacts` on the `magit-dash` MCP
+service with `repo`, optional `run_id` and `branch`, and `root` matching this
+checkout. It returns artifact paths: `index_file`, `jobs_file`, `log_file`,
+`plan_file`, and `failing_jobs`, or `status: \"no-failing-run\"` with `recent_runs`.
 
-Do NOT read the entire log file into context. Inspect the logs as files using
-search or tail inspection (failures typically appear in the last 150-200 lines).
-
-## Instructions:
-1. Call `magit_dash_ci_fetch_artifacts` (if it returns `status: \"no-failing-run\"`, inspect `recent_runs` and confirm which run to target).
-2. Analyze failures in `log_file` (search FAIL, errors, panics, or lint failures).
-3. Write a structured fix plan to `plan_file` (root cause, action items, verification).
-4. Present the fix plan to the user and ask confirmation before modifying source files.
-5. Implement a targeted fix and verify with narrow tests."
+"
+             agent-shell-workflow-library--fix-ci-instructions)
   :submit t
   :target :session-reuse
   :buffer-display :background
@@ -816,25 +806,19 @@ non-nil, fetches all repositories in parallel asynchronously."
   :category "CI/CD"
   :args ((group :prompt "Repository group (optional): " :type symbol :optional t)
          (branch :prompt "Branch (optional): " :optional t))
-  :template "Investigate and fix the failing CI runs across these repositories (branch `{{args.branch}}`):
+  :template (concat
+             "Fix CI across these repositories (branch `{{args.branch}}`):
 
 {{repos}}
 
-For each repository listed above, discover and call `magit_dash_ci_fetch_artifacts`
-on the `magit-dash` MCP service (passing `repo`, optional `branch`, and `root`).
-It runs asynchronously off the main thread and returns `log_file`, `jobs_file`,
-`index_file`, `plan_file`, and `failing_jobs` (or `status: \"no-failing-run\"` for
-passing repos).
+For each repository, discover and call `magit_dash_ci_fetch_artifacts` on
+`magit-dash` with `repo`, optional `branch`, and its checkout `root`. It returns
+`index_file`, `jobs_file`, `log_file`, `plan_file` and `failing_jobs`, or
+`status: \"no-failing-run\"` for passing repositories. Note shared root causes;
+link each repository's artifact index from the unified plan.
 
-Do NOT read entire log files into context. Inspect failing logs in parallel using
-search or tail inspection (failures typically appear in the last 150-200 lines).
-
-## Instructions:
-1. Call `magit_dash_ci_fetch_artifacts` across the group and skip passing repos.
-2. Analyze failures across failing repos and note any shared root causes.
-3. Write a unified fix plan (per-repo root cause, action items, verification).
-4. Present the fix plan to the user and ask confirmation before modifying source files.
-5. Implement targeted fixes across the failing repositories and verify each with narrow tests or `elisp_validate`."
+"
+             agent-shell-workflow-library--fix-ci-instructions)
   :submit t
   :target :session-reuse
   :buffer-display :background

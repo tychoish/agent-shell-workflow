@@ -671,6 +671,27 @@ match-data `replace-regexp-in-string' relies on for subsequent matches."
 
 
 
+(ert-deftest agent-shell-workflow/fix-ci-shared-repair-contract ()
+  "Every CI repair entry point retains confirmation, prevention and commits."
+  (seq-do
+   (lambda (id)
+     (let ((text (agent-shell-workflow-render
+                  (agent-shell-workflow-spec-template
+                   (agent-shell-workflow-get id))
+                  (list :repos (list (list :name "sample" :path "/tmp/sample"))
+                        :args (list :repo "org/sample" :branch "main"
+                                    :multi-package-run-id "sample")))))
+       (seq-do (lambda (instruction)
+                 (should (string-match-p (regexp-quote instruction) text)))
+               '("ask_question" "AskUserQuestion" "request_user_input"
+                 "wait for confirmation before editing source"
+                 "prevent this class of bug recurring"
+                 "After initial validation passes"
+                 "Keep the plan/tracker current" "Conventional"
+                 "elisp_validate" "NEVER" "PUSH"))
+       (should (string-match-p "magit_dash_ci_fetch_artifacts" text))))
+   '(fix-ci group-fix-ci multi-package-fix-ci)))
+
 (ert-deftest agent-shell-workflow/library-fix-ci-unique-directories-prevent-collision ()
   "fix-ci pre-op creates distinct directories across multiple attempts without overwriting."
   (let ((tmp-dir (make-temp-file "asq-fix-ci-col-test-" t)))
