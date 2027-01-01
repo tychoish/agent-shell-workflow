@@ -34,38 +34,24 @@
 ;; Shared shell and git utilities
 (defconst agent-shell-workflow-library--fix-ci-instructions
   "## Repair contract
-1. Match the artifacts to the requested repository, branch and run. Skip passing
-   repositories. If no failing run matches or the cause is ambiguous, use an
-   available `ask_question`, `AskUserQuestion`, or `request_user_input` tool to
-   resolve the target. Do not silently choose a different run.
-2. Read the index and failing job metadata first, then search relevant log
-   excerpts. Do NOT read the entire log file into context; start with the last
-   150-200 lines when useful. Fetch independent repositories in parallel only
-   when supported; keep dependent repairs and validation ordered.
-3. Write a concise fix plan at `plan_file` (one linked unified plan for a group):
-   root cause, per-repository changes, regression test and validation. Identify
-   a concrete way to prevent this class of bug recurring: a validation rule,
-   architectural correction, test, or process change. Implement the prevention
-   in scope; record any larger follow-up with an owner/next action and rationale.
-4. Present the proposed plan through `ask_question`, `AskUserQuestion`, or
-   `request_user_input` and wait for confirmation before editing source. Reuse
-   explicit approval already given for this plan. Keep the question pending;
-   continue independent investigation while waiting. Do not end the turn with
-   a prose confirmation request. If no question tool exists, report that
-   limitation and ask in prose; never treat silence as approval.
-5. Preserve unrelated edits. Keep the plan/tracker current as work starts,
-   succeeds or blocks. Add a regression test that fails before the repair when
-   feasible, implement the fix and prevention, then run focused validation.
-6. After initial validation passes, update the tracker with evidence and commit
-   only the validated repair files in each repository using Conventional
-   Commits. Inspect the staged diff and exclude unrelated or generated artifacts.
-   Run any mandatory pre-commit gate before committing; a failed or unavailable
-   check remains a recorded blocker, never a claimed pass. Do not ask again for
-   permission to commit this approved repair. Keep refactoring commits separate.
-7. Run the required full validation after the final edit (`elisp_validate` on
-   builder for Elisp); record results, prevention and commit IDs in the tracker
-   and final response. Commit any validated follow-up changes as well. NEVER
-   PUSH: leave all commits local, including in a multi-package release loop."
+1. Match the requested repository, branch and run; skip passing repositories.
+   If the target or cause is ambiguous, ask using an available question tool.
+2. Read the index and job metadata, then search relevant log excerpts; avoid
+   loading entire logs. Fetch independent repositories in parallel when possible.
+3. Write a plan at `plan_file` (link one unified plan for groups): root cause,
+   changes, regression test, validation and prevention. Record larger follow-ups
+   with an owner, next action and rationale. Ask for plan approval before editing;
+   reuse prior approval, continue independent work while waiting, and never treat
+   silence as approval. If no question tool exists, explain and ask in prose.
+4. Preserve unrelated edits and update the tracker throughout. Add a failing
+   regression test where feasible, fix the cause and prevention, and run focused
+   validation and mandatory pre-commit checks. Record unavailable or failed checks.
+5. After initial validation passes, inspect the staged diff and commit only the
+   validated repair using Conventional Commits; keep refactoring separate. The
+   approved repair includes commit authorization. Never push.
+6. After the final edit, run full required validation (`elisp_validate` on builder
+   for Elisp). Record results, prevention and commit IDs in the tracker and final
+   response; commit validated follow-ups locally."
   "Shared confirmation, validation and commit contract for CI repair agents.")
 
 (defun agent-shell-workflow-library--shell (&rest args)

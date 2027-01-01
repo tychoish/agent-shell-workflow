@@ -666,8 +666,8 @@ match-data `replace-regexp-in-string' relies on for subsequent matches."
     (should (string-match-p "magit-dash" rendered))
     (should (string-match-p "org/app" rendered))
     (should (string-match-p "123" rendered))
-    (should (string-match-p "Do NOT read the entire log file into context" rendered))
-    (should (string-match-p "150-200 lines" rendered))))
+    (should (string-match-p "loading entire logs" rendered))
+    (should (string-match-p "search relevant log excerpts" rendered))))
 
 
 
@@ -683,12 +683,10 @@ match-data `replace-regexp-in-string' relies on for subsequent matches."
                                     :multi-package-run-id "sample")))))
        (seq-do (lambda (instruction)
                  (should (string-match-p (regexp-quote instruction) text)))
-               '("ask_question" "AskUserQuestion" "request_user_input"
-                 "wait for confirmation before editing source"
-                 "prevent this class of bug recurring"
-                 "After initial validation passes"
-                 "Keep the plan/tracker current" "Conventional"
-                 "elisp_validate" "NEVER" "PUSH"))
+               '("question tool" "plan approval before editing"
+                 "regression test" "prevention" "After initial validation passes"
+                 "update the tracker" "Conventional" "elisp_validate"
+                 "Never push"))
        (should (string-match-p "magit_dash_ci_fetch_artifacts" text))))
    '(fix-ci group-fix-ci multi-package-fix-ci)))
 
